@@ -49,7 +49,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.ScrollState
@@ -109,6 +108,7 @@ import app.rilan.daily.ui.components.LoadingDots
 import app.rilan.daily.ui.components.LoadingLines
 import app.rilan.daily.ui.components.SectionLabel
 import app.rilan.daily.ui.components.TextAction
+import app.rilan.daily.ui.components.VerticalFirstPager
 import app.rilan.daily.ui.theme.RilanColors
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -203,7 +203,8 @@ fun HomeScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            HorizontalPager(
+            // 竖向优先：简报 / 信息流里的上下滑不会再被 Pager 抢走斜向手势。
+            VerticalFirstPager(
                 state = pager,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 4.dp),

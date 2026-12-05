@@ -594,10 +594,12 @@ fun AiMarkdown(
     }
 }
 
+/** 粗体标记只编译一次：AI 总结可能几十行，逐行 new Regex 会在滚动/心跳重组时白白吃主线程。 */
+private val BOLD_MARKDOWN = Regex("\\*\\*(.+?)\\*\\*")
+
 private fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
     var index = 0
-    val regex = Regex("\\*\\*(.+?)\\*\\*")
-    regex.findAll(text).forEach { match ->
+    BOLD_MARKDOWN.findAll(text).forEach { match ->
         append(text.substring(index, match.range.first))
         withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = RilanColors.Text)) {
             append(match.groupValues[1])
