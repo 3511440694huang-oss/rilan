@@ -152,7 +152,7 @@ object DailyBriefPrompt {
    - 条件走 `AiAutoPolicy.shouldAutoGenerateBrief`；
    - `hasCachedBrief = prefs.aiCache(target.cacheKey)?.isNotBlank() == true`；
    - `contentReady = _home.value.sections.any { it.items.isNotEmpty() } || _settings.value.lastContentAt > 0L`
-     （首个安装内容还没回来时先不生成；失败也靠 onTick 重试）；
+     （首个安装内容还没回来时先不生成；失败后回前台最多再试 3 次，心跳不重复重试）；
    - 通过后调用内部 `generateDailyBrief(target)`；
    - 用一个 `in-memory` 的 `autoBriefAttemptedKey` 防止失败后每 20 秒重试；生成成功或读到缓存后清空。
 5. 触发点（都要接）：

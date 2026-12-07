@@ -178,7 +178,7 @@ fun SettingsScreen(
                 is ScheduleImportResult.Success -> {
                     val base = "导入完成：新增 ${result.added}，更新 ${result.updated}"
                     val skipped = if (result.skipped > 0) "，跳过 ${result.skipped}" else ""
-                    val warning = result.warnings.firstOrNull()?.let { "；$it" }.orEmpty()
+                    val warning = result.warnings.take(2).joinToString("；").takeIf { it.isNotBlank() }?.let { "；$it" }.orEmpty()
                     report("$base$skipped$warning")
                     backupInfo = withContext(Dispatchers.IO) { scheduleBackupInfo() }
                 }
@@ -199,7 +199,7 @@ fun SettingsScreen(
                     } else {
                         result.replaced
                     }
-                    val warning = result.warnings.firstOrNull()?.let { "；$it" }.orEmpty()
+                    val warning = result.warnings.take(2).joinToString("；").takeIf { it.isNotBlank() }?.let { "；$it" }.orEmpty()
                     report("已恢复 $total 条$warning")
                     backupInfo = withContext(Dispatchers.IO) { scheduleBackupInfo() }
                 }

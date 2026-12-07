@@ -35,7 +35,7 @@
 
 - 最新 Release：[github.com/3511440694huang-oss/rilan/releases](https://github.com/3511440694huang-oss/rilan/releases)
 - 当前版本：`rilan-1.9.0.apk`（6.3 MB）
-- SHA-256：`7bdf8f1b65f47b0ee860555df7dc906ffa89fda5aca4f5ccae77d5a30e082474`
+- SHA-256：`48be16b9020095a92ebf83f7ab64d25840c9ecbc788344916c42fcbce5c8945d`
 
 ## 安装
 
@@ -260,8 +260,8 @@ bash build.sh :app:testDebugUnitTest :app:assembleRelease
 ## 构建信息
 
 - 版本：1.9.0（versionCode 18）
-- APK：`rilan-1.9.0.apk`，6,574,235 字节
-- APK SHA-256：`7bdf8f1b65f47b0ee860555df7dc906ffa89fda5aca4f5ccae77d5a30e082474`
+- APK：`rilan-1.9.0.apk`，6,575,315 字节
+- APK SHA-256：`48be16b9020095a92ebf83f7ab64d25840c9ecbc788344916c42fcbce5c8945d`
 - 签名证书 SHA-256：`1dde9d980f62b715f29c20b421063f1d3d796085adf7de7e9907dd16d845bcbd`（与 1.6.0 相同）
 - 单元测试：113/113 通过（日程重复与生日跨年 9、数日子 15、插件解析 6、MCP 协议与鉴权 6、DeepSeek 响应 3、定位文案 2、HTTP 条件请求 2、翻页手势仲裁 18、简报目标日与自动策略 22、简报提示词 10、日程导入导出 20）
 

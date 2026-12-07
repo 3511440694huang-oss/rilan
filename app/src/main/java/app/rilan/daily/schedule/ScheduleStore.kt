@@ -144,9 +144,9 @@ class ScheduleStore(context: Context) {
 
     /** 启动时补一次「今天还没备份」的检查；失败不影响日程读写。 */
     fun backupIfDue() {
-        synchronized(lock) {
-            autoBackup(_events.value)
-        }
+        // 只取快照，序列化与写文件丢给备份线程：不占锁、不占调用方线程。
+        val snapshot = _events.value
+        runCatching { backupExecutor.execute { autoBackup(snapshot) } }
     }
 
     // ── 内部实现 ────────────────────────────────────────────────────────────

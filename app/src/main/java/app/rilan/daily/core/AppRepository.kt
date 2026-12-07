@@ -897,10 +897,22 @@ class AppRepository(context: Context) : McpHost {
                 ).trim().take(6_000)
 
                 val latest = prefs.aiCache(target.cacheKey)?.takeIf { it.isNotBlank() }
+                if (latest == null && baseline != null) {
+                    // 生成期间用户点了「清空 AI 内容」：不要把刚生成的结果又写回来。
+                    autoBriefAttemptedKey = null
+                    autoBriefAttempts.remove(target.cacheKey)
+                    _home.update {
+                        it.copy(dailyBrief = it.dailyBrief.copy(loading = false))
+                    }
+                    return@launch
+                }
                 if (latest != null && latest != baseline) {
                     // 生成期间已有别的路径写回（例如 MCP save_daily_brief）：保留它。
                     autoBriefAttemptedKey = null
                     autoBriefAttempts.remove(target.cacheKey)
+                    _home.update {
+                        it.copy(dailyBrief = it.dailyBrief.copy(loading = false))
+                    }
                     return@launch
                 }
                 prefs.putAiCache(target.cacheKey, content)
@@ -985,12 +997,14 @@ class AppRepository(context: Context) : McpHost {
         // 另一条触发路径已经起跑时先让位：不要先把「本轮试过」写死，
         // 否则 CAS 失败的那一次会把真正在跑的这一份记录成已尝试。
         if (aiJob?.isActive == true || briefGenerating.get()) return
-        val attempts = autoBriefAttempts[target.cacheKey] ?: 0
-        if (attempts >= MAX_AUTO_BRIEF_ATTEMPTS) return
         // 心跳不重复锤接口；回到前台时允许再试一次，最多 MAX_AUTO_BRIEF_ATTEMPTS 次。
         if (autoBriefAttemptedKey == target.cacheKey && !retryOnForeground) return
+        // compute 是原子自增，避免 onTick 与天气回调同时读-改-写时白扣一次重试预算。
+        val attemptNo = autoBriefAttempts.compute(target.cacheKey) { _, old ->
+            (old ?: 0) + 1
+        } ?: 1
+        if (attemptNo > MAX_AUTO_BRIEF_ATTEMPTS) return
         autoBriefAttemptedKey = target.cacheKey
-        autoBriefAttempts[target.cacheKey] = attempts + 1
         generateDailyBrief(target, silent = true)
     }
 
@@ -1029,14 +1043,22 @@ class AppRepository(context: Context) : McpHost {
                     .thenBy { it.time ?: "" }
                     .thenByDescending { it.priority.ordinal }
             )
+        // 只带今天真正抓回来的分区：失败分区沿用旧 updatedAt，跨零点后自动被排除；
+        // 单源部分失败但条目是今天新抓的，仍然保留（不再按 error 整类丢掉）。
+        val dayStart = LocalDate.now()
+            .atStartOfDay(ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+        val sections = _home.value.sections.filter {
+            it.items.isNotEmpty() && it.updatedAt >= dayStart
+        }
         return DailyBriefPrompt.build(
             DailyBriefInput(
                 target = target,
                 now = LocalDateTime.now(),
                 weather = _home.value.weather,
                 events = events,
-                // 抓取失败的分区会保留旧条目；不要把带 error 的旧内容写进今天的简报。
-                sections = _home.value.sections.filter { it.items.isNotEmpty() && it.error == null },
+                sections = sections,
             )
         )
     }
@@ -1442,10 +1464,10 @@ class AppRepository(context: Context) : McpHost {
         val stored = scheduleStore.replaceAll(merged.events)
         // replaceAll 有 5000 条上限：超出部分必须说清楚，不能报「新增 3000」却只留下 1000。
         val dropped = (merged.events.size - stored.size).coerceAtLeast(0)
-        val warnings = if (dropped > 0) {
-            parsed.warnings + "超过 5000 条上限，$dropped 条未写入"
-        } else {
-            parsed.warnings
+        // 截断提示排在最前：设置页只显示前两条，不能被解析告警挤掉。
+        val warnings = buildList {
+            if (dropped > 0) add("超过 5000 条上限，$dropped 条未写入")
+            addAll(parsed.warnings)
         }
         return ScheduleImportResult.Success(
             // 以真正落库的条数算新增，避免上限截断后数字虚高。
