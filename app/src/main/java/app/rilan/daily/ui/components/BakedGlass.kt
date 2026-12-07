@@ -209,6 +209,20 @@ internal object BakedGlass {
         paint.color = BackdropTint.toArgb()
         canvas.drawRect(0f, 0f, w, h, paint)
 
+        // 四角压暗一起烘进来：它也是整屏一层横向渐变，合并后不再单独画。
+        paint.shader = LinearGradient(
+            0f, 0f, w, 0f,
+            intArrayOf(
+                Color(0x5C070912).toArgb(),
+                Color.Transparent.toArgb(),
+                Color.Transparent.toArgb(),
+                Color(0x4D070912).toArgb(),
+            ),
+            null,
+            Shader.TileMode.CLAMP,
+        )
+        canvas.drawRect(0f, 0f, w, h, paint)
+
         return publish(key, bitmap)
     }
 

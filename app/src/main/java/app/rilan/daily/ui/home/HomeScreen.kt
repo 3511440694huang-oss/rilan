@@ -85,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.rilan.daily.core.AiText
 import app.rilan.daily.core.Category
 import app.rilan.daily.core.DayCounter
 import app.rilan.daily.core.Direction
@@ -162,6 +163,10 @@ fun HomeScreen(
     var selected by rememberSaveable { mutableStateOf("ALL") }
     val active = sections.firstOrNull { it.category.name == selected }
     val total = remember(sections) { sections.sumOf { it.items.size } }
+    // 信息流的「更新于」只认板块自己的抓取时间：HomeState.lastUpdated 会被天气刷新
+    // 一起推高（applyWeather / refreshWeatherFast 都写它），拿它当列表参数会让
+    // 排行榜每 60 秒整页重组、可见行重排一次，正好卡在滑动中途。
+    val contentUpdated = remember(sections) { sections.maxOfOrNull { it.updatedAt } ?: 0L }
     val pager = rememberPagerState(pageCount = { PAGE_LABELS.size })
     val scope = rememberCoroutineScope()
     // 落到「信息流」页时先刷一次，比等下一个 2 分钟周期更快。
@@ -241,7 +246,10 @@ fun HomeScreen(
             ) {
                 when (page) {
                     0 -> BriefingPage(
-                        state = state,
+                        brief = state.dailyBrief,
+                        insight = state.weatherInsight,
+                        sections = sections,
+                        weatherReady = state.weather?.daily?.isNotEmpty() == true,
                         aiConfigured = aiConfigured,
                         total = total,
                         onGenerateBrief = onGenerateBrief,
@@ -269,10 +277,11 @@ fun HomeScreen(
                     )
 
                     2 -> NewsPage(
-                        state = state,
                         sections = sections,
                         total = total,
                         selected = active?.category,
+                        lastUpdated = contentUpdated,
+                        contentError = state.contentError,
                         onSelectAll = { selected = "ALL" },
                         onSelect = { selected = it.name },
                         onItemClick = onItemClick,
@@ -487,7 +496,10 @@ private fun PageRail(
 
 @Composable
 private fun BriefingPage(
-    state: HomeState,
+    brief: AiText,
+    insight: AiText,
+    sections: List<NewsSection>,
+    weatherReady: Boolean,
     aiConfigured: Boolean,
     total: Int,
     onGenerateBrief: () -> Unit,
@@ -495,15 +507,13 @@ private fun BriefingPage(
     sheen: Float,
     bottomInset: Dp,
 ) {
-    val brief = state.dailyBrief
-    val insight = state.weatherInsight
     // 18:00 之后给明天的穿衣建议，其余时间给今天。不要 remember：
     // 18:00 / 零点心跳会清掉旧卡片触发重组，这里要跟着重算目标日。
     val briefTarget = briefTargetNow()
-    val sources = remember(state.sections) {
-        state.sections.flatMap { it.items }.map { it.source }.filter { it.isNotBlank() }.distinct().size
+    val sources = remember(sections) {
+        sections.flatMap { it.items }.map { it.source }.filter { it.isNotBlank() }.distinct().size
     }
-    val categories = remember(state.sections) { state.sections.count { it.items.isNotEmpty() } }
+    val categories = remember(sections) { sections.count { it.items.isNotEmpty() } }
 
     GlassCard(
         modifier = Modifier.fillMaxSize(),
@@ -543,7 +553,7 @@ private fun BriefingPage(
                 aiConfigured = aiConfigured,
                 total = total,
                 forTomorrow = briefTarget.isTomorrow,
-                weatherReady = state.weather?.daily?.isNotEmpty() == true,
+                weatherReady = weatherReady,
                 onGenerate = onGenerateBrief,
                 onOpenSettings = onOpenAiSettings,
             )
@@ -787,10 +797,11 @@ private fun OverviewTile(
 
 @Composable
 private fun NewsPage(
-    state: HomeState,
     sections: List<NewsSection>,
     total: Int,
     selected: Category?,
+    lastUpdated: Long,
+    contentError: String?,
     onSelectAll: () -> Unit,
     onSelect: (Category) -> Unit,
     onItemClick: (NewsItem) -> Unit,
@@ -820,7 +831,7 @@ private fun NewsPage(
                     index = "03",
                     label = "信息流",
                     title = "今天收下来的",
-                    hint = updatedText(state.lastUpdated).ifBlank { "等待第一次更新" },
+                    hint = updatedText(lastUpdated).ifBlank { "等待第一次更新" },
                     trailing = {
                         Text(
                             "$total 条",
@@ -850,8 +861,8 @@ private fun NewsPage(
                         color = RilanColors.TextTertiary,
                     )
                 }
-                if (!state.contentError.isNullOrBlank()) {
-                    ErrorLine(state.contentError)
+                if (!contentError.isNullOrBlank()) {
+                    ErrorLine(contentError)
                 }
             }
 

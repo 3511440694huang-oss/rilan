@@ -166,22 +166,13 @@ fun AppBackdrop(
             }
         }
 
-        // 背景是整屏最大的一块静态绘制：画刷缓存一次 + 独立图层，
-        // 列表滚动时它只被合成，不会跟着每帧重录。
+        // 四角压暗已经烘进壁纸压暗贴图，这里只剩一层颗粒：
+        // 整屏填充从「scrim + 夜色 + 四角 + 颗粒」四次降到「压暗贴图 + 颗粒」两次。
         Spacer(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer()
-                .drawWithCache {
-                    // 四角压暗，照片才不会在边缘抢走卡片的注意力。
-                    val corners = Brush.horizontalGradient(
-                        listOf(Color(0x5C070912), Color.Transparent, Color.Transparent, Color(0x4D070912))
-                    )
-                    onDrawBehind {
-                        drawRect(corners)
-                        drawRect(GrainBrush, alpha = 0.22f)
-                    }
-                }
+                .drawBehind { drawRect(GrainBrush, alpha = 0.22f) }
         )
 
         content()
@@ -189,6 +180,11 @@ fun AppBackdrop(
 }
 
 private val BackdropScrim = Brush.verticalGradient(*BackdropScrimStops.toTypedArray())
+
+/** 四角压暗：烘焙进壁纸压暗贴图，降级路径也用它。 */
+private val BackdropCorners = Brush.horizontalGradient(
+    listOf(Color(0x5C070912), Color.Transparent, Color.Transparent, Color(0x4D070912))
+)
 
 @Composable
 private fun FallbackBackdrop() {
@@ -207,6 +203,8 @@ private fun FallbackBackdrop() {
                 onDrawBehind {
                     drawRect(RilanColors.Ink)
                     drawCircle(glow, radius = radius, center = center)
+                    // 没有壁纸时也保留四角压暗，和照片状态看起来一致。
+                    drawRect(BackdropCorners)
                     drawRect(GrainBrush, alpha = 0.26f)
                 }
             }
