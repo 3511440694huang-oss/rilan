@@ -74,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -214,18 +215,28 @@ fun HomeScreen(
             Box(
                 Modifier
                     .fillMaxSize()
+                    // 只做缩放/位移，不再改图层 alpha：Compose 的 GraphicsLayer 默认
+                    // CompositingStrategy.Auto，alpha < 1 时会走离屏缓冲——翻页时
+                    // 两张全屏卡各开一张，是最重的一帧。变暗改成在内容上叠一层
+                    // 半透明夜色，视觉等价，但不需要离屏合成。
                     .graphicsLayer {
                         // 只在绘制层读取 pager 偏移，避免翻页时四张卡整页重组。
-                        // 用公开状态直接算，不再靠 getOffsetFractionForPage + 异常兜底：
-                        // 那个 API 在页码与快照不同步时会抛异常，每帧构造一次异常很卡。
                         val distance = (
                             (pager.currentPage - page) + pager.currentPageOffsetFraction
                             ).absoluteValue.coerceIn(0f, 1f)
                         val scale = 1f - 0.042f * distance
                         scaleX = scale
                         scaleY = scale
-                        alpha = 1f - 0.18f * distance
                         translationY = 7.dp.toPx() * distance
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        val distance = (
+                            (pager.currentPage - page) + pager.currentPageOffsetFraction
+                            ).absoluteValue.coerceIn(0f, 1f)
+                        if (distance > 0.002f) {
+                            drawRect(RilanColors.Ink.copy(alpha = 0.18f * distance))
+                        }
                     },
             ) {
                 when (page) {
@@ -251,6 +262,9 @@ fun HomeScreen(
                         onRelocate = onRelocate,
                         sheen = 0.46f,
                         bottomInset = bottomInset,
+                        // 只有天气卡是当前页时才跑无限动画；离屏时静止，
+                        // 不再让不可见的图标按帧重绘、和列表抢帧预算。
+                        animateGlyph = pager.settledPage == 1 && !pager.isScrollInProgress,
                         modifier = Modifier.fillMaxSize(),
                     )
 

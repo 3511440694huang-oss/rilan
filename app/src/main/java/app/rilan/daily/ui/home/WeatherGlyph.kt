@@ -1,13 +1,11 @@
 package app.rilan.daily.ui.home
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -68,55 +66,43 @@ fun WeatherGlyph(
     code: Int,
     isDay: Boolean,
     modifier: Modifier = Modifier,
+    animate: Boolean = true,
 ) {
     val kind = weatherGlyphKind(code, isDay)
-    val transition = rememberInfiniteTransition(label = "weatherGlyph")
-    // 动画值只拿 State，不在组合阶段解包：解包会让这枚图标每帧重组一次，
-    // 进而连带整张卡片重组。下面在 draw 里读 value，只失效这一块画布。
-    val spin = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 56_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "glyphSpin",
-    )
-    val drift = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 8_400, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "glyphDrift",
-    )
-    val fall = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_450, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "glyphFall",
-    )
-    val pulse = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3_200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "glyphPulse",
-    )
+    // 单一时间源，约 24fps 推进。原来 4 个 rememberInfiniteTransition 会按屏幕
+    // 刷新率（最高 120Hz）每帧让这枚图标重画一次，并且每帧新建若干 Brush / Path：
+    // 天气卡里一滚动，这些工作和列表抢同一帧预算，就会被看成掉帧。
+    // 慢速旋转 / 漂移 / 落雨用 24fps 完全看不出差别，重绘与分配却降到 1/5。
+    val seconds = remember { mutableFloatStateOf(0f) }
+    if (animate) {
+        LaunchedEffect(Unit) {
+            var last = 0L
+            while (true) {
+                withFrameMillis { now ->
+                    if (now - last >= 40L) {
+                        last = now
+                        seconds.floatValue = (now % 86_400_000L) / 1000f
+                    }
+                }
+            }
+        }
+    }
 
     Canvas(
         modifier
-            // 独立绘制层：无限动画每帧只重录这枚 92dp 小图标，
-            // 滚动时也不会把整张玻璃卡（渐变 + 噪点）一起重录。
+            // 独立绘制层：动画每帧只重录这枚 92dp 小图标，
+            // 不会把整张玻璃卡（渐变 + 噪点）一起重录。
             .graphicsLayer(),
     ) {
-        drawFullGlyph(kind, spin.value, drift.value, fall.value, pulse.value)
+        val t = seconds.floatValue
+        val driftPhase = t / 8.4f % 2f
+        drawFullGlyph(
+            kind = kind,
+            spin = (t / 56f % 1f) * 360f,
+            drift = if (driftPhase <= 1f) driftPhase else 2f - driftPhase,
+            fall = t / 1.45f % 1f,
+            pulse = t / 3.2f % 1f,
+        )
     }
 }
 
@@ -128,7 +114,9 @@ fun WeatherMiniGlyph(
     modifier: Modifier = Modifier,
 ) {
     val kind = weatherGlyphKind(code, isDay)
-    Canvas(modifier) {
+    // 独立图层：小时/七天条里有近十个这样的图标，滚动时父级每帧重录，
+    // 没有图层的话每个图标每帧都要重建径向渐变 shader；有图层只录一次。
+    Canvas(modifier.graphicsLayer()) {
         drawMiniGlyph(kind)
     }
 }

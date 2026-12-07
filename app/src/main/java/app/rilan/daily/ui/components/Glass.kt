@@ -52,6 +52,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ImageShader
 import androidx.compose.ui.graphics.ShaderBrush
@@ -70,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.rilan.daily.core.AiText
@@ -77,6 +79,7 @@ import app.rilan.daily.core.WallpaperInfo
 import app.rilan.daily.ui.theme.RilanColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -94,7 +97,9 @@ fun AppBackdrop(
     // 旧版按长边解码在 Crossfade 期间两张位图叠加接近 46MB，低内存机型会闪退、
     // 滚动时大位图合成也会卡顿。短边尺寸已够铺满竖屏（上面还压着两层 scrim）。
     val metrics = LocalContext.current.resources.displayMetrics
-    val targetEdge = minOf(metrics.widthPixels, metrics.heightPixels)
+    // Crop 到竖屏时，决定清晰度的是屏幕长边（照片的短边会被拉满整屏），
+    // 按短边解码会让 4K 壁纸只剩 960px，放大 5 倍后整屏发糊。
+    val targetEdge = maxOf(metrics.widthPixels, metrics.heightPixels)
 
     LaunchedEffect(wallpaper?.path, targetEdge) {
         val path = wallpaper?.path
@@ -107,11 +112,7 @@ fun AppBackdrop(
         }
     }
 
-    Box(
-        modifier
-            .fillMaxSize()
-            .background(RilanColors.Ink)
-    ) {
+    Box(modifier.fillMaxSize()) {
         // 每天一张必应壁纸，铺满整屏；卡片是它上面的一张半透明玻璃。
         Crossfade(
             targetState = photo,
@@ -134,15 +135,30 @@ fun AppBackdrop(
                             },
                     )
                     // 一层深靛蓝的夜色压住照片的亮部，保证白字与玻璃上方的可读性。
-                    Box(
+                    // scrim + 极淡夜色合成一张半分辨率贴图：原来每帧两次全屏
+                    // 半透明填充，现在只贴一次纹理，视觉不变。
+                    Spacer(
                         Modifier
                             .fillMaxSize()
-                            .background(BackdropScrim)
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(Color(0x14070A18))
+                            .drawWithCache {
+                                val dst = IntSize(
+                                    size.width.roundToInt(),
+                                    size.height.roundToInt(),
+                                )
+                                val scrim = runCatching { BakedGlass.backdropScrim(dst) }.getOrNull()
+                                onDrawBehind {
+                                    if (scrim != null) {
+                                        drawImage(
+                                            image = scrim,
+                                            dstSize = dst,
+                                            filterQuality = FilterQuality.Low,
+                                        )
+                                    } else {
+                                        drawRect(BackdropScrim)
+                                        drawRect(BackdropTint)
+                                    }
+                                }
+                            }
                     )
                 }
             } else {
@@ -172,13 +188,7 @@ fun AppBackdrop(
     }
 }
 
-private val BackdropScrim = Brush.verticalGradient(
-    0f to Color(0xA6070A14),
-    0.18f to Color(0x66070A14),
-    0.52f to Color(0x3D070A14),
-    0.76f to Color(0x990A0C18),
-    1f to Color(0xE6070912),
-)
+private val BackdropScrim = Brush.verticalGradient(*BackdropScrimStops.toTypedArray())
 
 @Composable
 private fun FallbackBackdrop() {
@@ -225,17 +235,6 @@ fun GlassCard(
         label = "glassPress",
     )
 
-    val topFill = if (strong) {
-        RilanColors.SurfaceRaised.copy(alpha = 0.54f)
-    } else {
-        RilanColors.SurfaceRaised.copy(alpha = 0.46f)
-    }
-    val bottomFill = if (strong) {
-        RilanColors.Ink.copy(alpha = 0.70f)
-    } else {
-        RilanColors.Ink.copy(alpha = 0.76f)
-    }
-
     Box(
         modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
@@ -253,122 +252,127 @@ fun GlassCard(
                 } else Modifier
             ),
     ) {
-        // 玻璃本体 + 双层边放在同一个独立图层里：
-        // 滚动 / 翻页时这一整块静态绘制只做合成，不会跟着每帧重录。
-        Box(
+        // 玻璃本体：大卡的静态渐变走半分辨率烘焙贴图，小卡保持逐层绘制。
+        // 颗粒 / 顶部高光 / 双层描边仍在全分辨率下画，避免发糊。
+        Spacer(
             Modifier
                 .matchParentSize()
-                .graphicsLayer(),
-        ) {
-            // 1~2. 玻璃的颜色、冷光、反光、内阴影、颗粒、顶部高光，全部画进一块
-            //      drawWithCache 的画布里：
-            //      · 渐变画刷只在尺寸变化时构造一次，滚动时不再每帧 new 一堆 Brush/Shader；
-            //      · 外面套一层独立图层，滚动/翻页时这块最贵的绘制不会被重录，
-            //        只重录真正在动的内容，滑动手感才跟得上手指。
-            //      不再在卡片里额外铺一层壁纸折射：那层图只在静止时出现，
-            //      滑动时会整个消失，卡片看起来像「停下就被加了半透明遮罩」。
-            val deepMid = RilanColors.Deep.copy(alpha = if (strong) 0.58f else 0.65f)
-            Spacer(
-                Modifier
-                    .matchParentSize()
-                    .drawWithCache {
-                        val w = size.width
-                        val h = size.height
-                        val fill = Brush.verticalGradient(
-                            0f to topFill,
-                            0.42f to deepMid,
-                            1f to bottomFill,
-                        )
-                        // 左上冷光、右下暖光，给透明表面一点“被照亮”的方向。
-                        val coldLight = Brush.radialGradient(
-                            listOf(RilanColors.Moon.copy(alpha = 0.11f), Color.Transparent),
-                            center = Offset(w * 0.08f, 0f),
-                            radius = w * 0.86f,
-                        )
-                        val warmLight = Brush.radialGradient(
-                            listOf(RilanColors.Dawn.copy(alpha = 0.07f), Color.Transparent),
-                            center = Offset(w * 0.98f, h),
-                            radius = w * 0.7f,
-                        )
-                        // 斜向反光：sheen 由调用方固定，尺寸不变时位置也不变。
-                        val sheenX = w * (sheen.coerceIn(0f, 1f) * 1.15f - 0.1f)
-                        val sheenBrush = Brush.linearGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.White.copy(alpha = 0.055f),
-                                Color.White.copy(alpha = 0.016f),
-                                Color.Transparent,
-                            ),
-                            start = Offset(sheenX, 0f),
-                            end = Offset(sheenX + w * 0.46f, h),
-                        )
-                        // 底部内阴影：玻璃才有厚度。
-                        // 只用极淡的一层，且画在离底部很窄的区间——旧版 0.64 起铺到 1f、
-                        // 18% 纯黑，用户看到的是每张卡底部一整块半透明黑矩形，很突兀。
-                        val innerShadow = Brush.verticalGradient(
-                            0.93f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.06f),
-                        )
-                        val topLine = Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.White.copy(alpha = 0.34f),
-                                Color.White.copy(alpha = 0.12f),
-                                Color.Transparent,
-                            ),
-                            startX = w * 0.08f,
-                            endX = w * 0.92f,
-                        )
-                        val lineY = 1.2.dp.toPx()
-                        onDrawBehind {
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val topFill = if (strong) {
+                        RilanColors.SurfaceRaised.copy(alpha = 0.54f)
+                    } else {
+                        RilanColors.SurfaceRaised.copy(alpha = 0.46f)
+                    }
+                    val deepMid = RilanColors.Deep.copy(alpha = if (strong) 0.58f else 0.65f)
+                    val bottomFill = if (strong) {
+                        RilanColors.Ink.copy(alpha = 0.70f)
+                    } else {
+                        RilanColors.Ink.copy(alpha = 0.76f)
+                    }
+                    val fill = Brush.verticalGradient(
+                        0f to topFill,
+                        0.42f to deepMid,
+                        1f to bottomFill,
+                    )
+                    val coldLight = Brush.radialGradient(
+                        listOf(RilanColors.Moon.copy(alpha = 0.11f), Color.Transparent),
+                        center = Offset(w * 0.08f, 0f),
+                        radius = w * 0.86f,
+                    )
+                    val warmLight = Brush.radialGradient(
+                        listOf(RilanColors.Dawn.copy(alpha = 0.07f), Color.Transparent),
+                        center = Offset(w * 0.98f, h),
+                        radius = w * 0.7f,
+                    )
+                    val sheenX = w * (sheen.coerceIn(0f, 1f) * 1.15f - 0.1f)
+                    val sheenBrush = Brush.linearGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.055f),
+                            Color.White.copy(alpha = 0.016f),
+                            Color.Transparent,
+                        ),
+                        start = Offset(sheenX, 0f),
+                        end = Offset(sheenX + w * 0.46f, h),
+                    )
+                    val innerShadow = Brush.verticalGradient(
+                        0.93f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.06f),
+                    )
+                    val lineY = 1.2.dp.toPx()
+                    val topLine = Brush.horizontalGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color.White.copy(alpha = 0.34f),
+                            Color.White.copy(alpha = 0.12f),
+                            Color.Transparent,
+                        ),
+                        startX = w * 0.08f,
+                        endX = w * 0.92f,
+                    )
+                    val dst = IntSize(w.roundToInt(), h.roundToInt())
+                    // 大卡：静态渐变烘成一张半分辨率贴图，每帧只做一次纹理填充，
+                    // 不再逐层重画整卡大小的渐变（两个径向渐变半径接近卡宽）。
+                    val skin = if (h >= 320.dp.toPx()) {
+                        runCatching { BakedGlass.card(dst, strong, sheen) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    onDrawBehind {
+                        if (skin != null) {
+                            drawImage(
+                                image = skin,
+                                dstSize = dst,
+                                filterQuality = FilterQuality.Low,
+                            )
+                        } else {
                             drawRect(fill)
                             drawCircle(coldLight, radius = w * 0.86f, center = Offset(w * 0.08f, 0f))
                             drawCircle(warmLight, radius = w * 0.7f, center = Offset(w * 0.98f, h))
                             drawRect(sheenBrush)
                             drawRect(innerShadow)
-                            // 颗粒。用一张 96px 的噪点图平铺，避免每帧画几百个圆。
-                            drawRect(GrainBrush, alpha = 0.52f)
-                            // 顶部的一条极细高光，只在玻璃边缘出现。
-                            drawLine(
-                                brush = topLine,
-                                start = Offset(w * 0.08f, lineY),
-                                end = Offset(w * 0.92f, lineY),
-                                strokeWidth = 1.dp.toPx(),
-                            )
                         }
+                        // 颗粒保持全分辨率：半分辨率放大后噪点会糊成一片。
+                        drawRect(GrainBrush, alpha = 0.52f)
+                        drawLine(
+                            brush = topLine,
+                            start = Offset(w * 0.08f, lineY),
+                            end = Offset(w * 0.92f, lineY),
+                            strokeWidth = 1.dp.toPx(),
+                        )
                     }
-            )
+                }
+        )
 
-            // 3. 双层边：外层是环境光，内层是玻璃的倒角。
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .border(
-                        width = 1.dp,
-                        brush = Brush.linearGradient(
-                            listOf(
-                                Color.White.copy(alpha = 0.30f),
-                                Color.White.copy(alpha = 0.055f),
-                                RilanColors.Dawn.copy(alpha = 0.13f),
-                                Color.White.copy(alpha = 0.14f),
-                            ),
+        // 双层边：外层是环境光，内层是玻璃的倒角。细线保持矢量，不烘焙。
+        Box(
+            Modifier
+                .matchParentSize()
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.30f),
+                            Color.White.copy(alpha = 0.055f),
+                            RilanColors.Dawn.copy(alpha = 0.13f),
+                            Color.White.copy(alpha = 0.14f),
                         ),
-                        shape = shape,
-                    )
-            )
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .padding(1.4.dp)
-                    .border(
-                        width = 0.6.dp,
-                        color = Color.White.copy(alpha = 0.075f),
-                        shape = shape,
-                    )
-            )
-
-        }
-
+                    ),
+                    shape = shape,
+                )
+        )
+        Box(
+            Modifier
+                .matchParentSize()
+                .padding(1.4.dp)
+                .border(
+                    width = 0.6.dp,
+                    color = Color.White.copy(alpha = 0.075f),
+                    shape = shape,
+                )
+        )
         Box(Modifier.padding(contentPadding), content = content)
     }
 }
@@ -488,22 +492,23 @@ fun SectionLabel(
     }
 }
 
+/** 分割线的横向渐变与宽度无关，全应用共用一个画刷，列表里不再逐条 new。 */
+private val DividerBrush = Brush.horizontalGradient(
+    listOf(
+        Color.Transparent,
+        Color.White.copy(alpha = 0.13f),
+        Color.White.copy(alpha = 0.045f),
+        Color.Transparent,
+    )
+)
+
 @Composable
 fun GlassDivider(modifier: Modifier = Modifier) {
     Box(
         modifier
             .fillMaxWidth()
             .height(0.75.dp)
-            .background(
-                Brush.horizontalGradient(
-                    listOf(
-                        Color.Transparent,
-                        Color.White.copy(alpha = 0.13f),
-                        Color.White.copy(alpha = 0.045f),
-                        Color.Transparent,
-                    )
-                )
-            )
+            .background(DividerBrush)
     )
 }
 
@@ -556,6 +561,25 @@ fun ErrorLine(text: String, modifier: Modifier = Modifier) {
 // AI 文本展示（内容由外部 MCP 写入）
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** 一行 AI 文本：level 0=正文，1/2/3=标题级别，-1=列表项。 */
+private class AiLine(val text: AnnotatedString, val level: Int)
+
+private fun parseAiLines(text: String): List<AiLine> {
+    val out = ArrayList<AiLine>(24)
+    text.lineSequence().forEach { raw ->
+        val line = raw.trim()
+        if (line.isEmpty()) return@forEach
+        when {
+            line.startsWith("###") -> out += AiLine(inlineMarkdown(line.removePrefix("###").trim()), 3)
+            line.startsWith("##") -> out += AiLine(inlineMarkdown(line.removePrefix("##").trim()), 2)
+            line.startsWith("#") -> out += AiLine(inlineMarkdown(line.removePrefix("#").trim()), 1)
+            line.startsWith("- ") || line.startsWith("• ") -> out += AiLine(inlineMarkdown(line.drop(2)), -1)
+            else -> out += AiLine(inlineMarkdown(line), 0)
+        }
+    }
+    return out
+}
+
 @Composable
 fun AiMarkdown(
     text: String,
@@ -563,32 +587,33 @@ fun AiMarkdown(
     color: Color = RilanColors.TextSecondary,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
 ) {
-    val lines = remember(text) { text.lines() }
+    // 解析结果按原文缓存。HomeState 每 60 秒会被心跳/天气推进一次，
+    // 不缓存的话几十行正文每次都要重跑正则、重建 AnnotatedString，
+    // 文本参数变化还会让每行重新排版，正好砸在滑动的某一帧上。
+    val lines = remember(text) { parseAiLines(text) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        lines.forEach { raw ->
-            val line = raw.trim()
-            if (line.isEmpty()) return@forEach
-            when {
-                line.startsWith("###") -> Text(
-                    inlineMarkdown(line.removePrefix("###").trim()),
+        lines.forEach { line ->
+            when (line.level) {
+                3 -> Text(
+                    line.text,
                     style = style.copy(fontWeight = FontWeight.SemiBold, fontSize = style.fontSize * 1.04f),
                     color = RilanColors.Text,
                 )
-                line.startsWith("##") -> Text(
-                    inlineMarkdown(line.removePrefix("##").trim()),
+                2 -> Text(
+                    line.text,
                     style = style.copy(fontWeight = FontWeight.SemiBold, fontSize = style.fontSize * 1.08f),
                     color = RilanColors.Text,
                 )
-                line.startsWith("#") -> Text(
-                    inlineMarkdown(line.removePrefix("#").trim()),
+                1 -> Text(
+                    line.text,
                     style = style.copy(fontWeight = FontWeight.SemiBold, fontSize = style.fontSize * 1.12f),
                     color = RilanColors.Text,
                 )
-                line.startsWith("- ") || line.startsWith("• ") -> Row {
+                -1 -> Row {
                     Text("·", color = RilanColors.Moon, style = style, modifier = Modifier.padding(end = 8.dp))
-                    Text(inlineMarkdown(line.drop(2)), style = style, color = color)
+                    Text(line.text, style = style, color = color)
                 }
-                else -> Text(inlineMarkdown(line), style = style, color = color)
+                else -> Text(line.text, style = style, color = color)
             }
         }
     }
@@ -762,10 +787,10 @@ private fun photoBitmap(path: String, targetEdge: Int): ImageBitmap? {
     BitmapFactory.decodeFile(path, bounds)
     val longest = maxOf(bounds.outWidth, bounds.outHeight)
     if (longest <= 0) return null
-    val limit = if (targetEdge > 0) targetEdge else 2200
+    // 背景还有 1.16 倍放大，留一点余量；inSampleSize 只能是 2 的幂。
+    val limit = if (targetEdge > 0) targetEdge * 1.16f else 2200f
     var sample = 1
-    // 卡片和背景都有 1.16 倍放大，留一点余量；inSampleSize 只能是 2 的幂。
-    while (longest / sample > limit * 1.25f) sample *= 2
+    while (longest / sample > limit) sample *= 2
     val options = BitmapFactory.Options().apply {
         inSampleSize = sample
         inPreferredConfig = Bitmap.Config.ARGB_8888

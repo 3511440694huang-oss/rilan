@@ -35,11 +35,13 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.rilan.daily.core.DailyWeather
@@ -47,6 +49,7 @@ import app.rilan.daily.core.HourlyWeather
 import app.rilan.daily.core.WallpaperInfo
 import app.rilan.daily.core.WeatherData
 import app.rilan.daily.core.windDirectionLabel
+import app.rilan.daily.ui.components.BakedGlass
 import app.rilan.daily.ui.components.ErrorLine
 import app.rilan.daily.ui.components.GlassCard
 import app.rilan.daily.ui.components.GlassDivider
@@ -81,6 +84,7 @@ internal fun WeatherHero(
     onRelocate: () -> Unit,
     sheen: Float = 0.4f,
     bottomInset: Dp = 96.dp,
+    animateGlyph: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     GlassCard(
@@ -106,6 +110,7 @@ internal fun WeatherHero(
                     locating = locating,
                     locationError = locationError,
                     onRelocate = onRelocate,
+                    animateGlyph = animateGlyph,
                 )
                 if (error != null) {
                     Row(
@@ -134,15 +139,17 @@ internal fun WeatherHero(
 @Composable
 private fun WeatherAtmosphere(weather: WeatherData?) {
     val accent = weather?.let { weatherTint(it) } ?: RilanColors.Moon
-    // 整屏大气光是一块静态绘制：画刷按尺寸缓存一次，并放进独立图层。
-    // 否则天气卡里内容一滚动，这块径向渐变就会跟着每帧重录一次。
+    // 两团大径向渐变是整卡面积里最贵的两层：首次绘制时烘焙成半分辨率贴图，
+    // 内容滚动时每帧只贴一张图，不再逐层执行两个径向 shader。
     Spacer(
         Modifier
             .fillMaxSize()
-            .graphicsLayer()
             .drawWithCache {
                 val w = size.width
                 val h = size.height
+                val dst = IntSize(w.roundToInt(), h.roundToInt())
+                // 烘焙失败（例如极端内存压力）时退回逐层径向渐变，画面不能黑。
+                val overlay = runCatching { BakedGlass.atmosphere(dst, accent) }.getOrNull()
                 val cool = Offset(w * 0.82f, h * 0.10f)
                 val coolR = w * 0.78f
                 val coolBrush = Brush.radialGradient(
@@ -157,15 +164,19 @@ private fun WeatherAtmosphere(weather: WeatherData?) {
                     center = warm,
                     radius = warmR,
                 )
-                // 一条很淡的地平线，把天气卡和其他卡区分开
+                // 一条很淡的地平线，把天气卡和其他卡区分开。细线保持全分辨率。
                 val horizon = Brush.horizontalGradient(
                     listOf(Color.Transparent, accent.copy(alpha = 0.18f), Color.Transparent)
                 )
                 val lineY = h * 0.49f
                 val stroke = 0.8.dp.toPx()
                 onDrawBehind {
-                    drawCircle(coolBrush, radius = coolR, center = cool)
-                    drawCircle(warmBrush, radius = warmR, center = warm)
+                    if (overlay != null) {
+                        drawImage(image = overlay, dstSize = dst, filterQuality = FilterQuality.Low)
+                    } else {
+                        drawCircle(coolBrush, radius = coolR, center = cool)
+                        drawCircle(warmBrush, radius = warmR, center = warm)
+                    }
                     drawLine(
                         brush = horizon,
                         start = Offset(w * 0.12f, lineY),
@@ -185,6 +196,7 @@ private fun WeatherTop(
     locating: Boolean,
     locationError: String?,
     onRelocate: () -> Unit,
+    animateGlyph: Boolean,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
         Column(Modifier.weight(1f).padding(top = 2.dp)) {
@@ -280,6 +292,7 @@ private fun WeatherTop(
             HeroWeatherGlyph(
                 code = weather.weatherCode,
                 isDay = weather.isDay,
+                animate = animateGlyph,
                 modifier = Modifier.size(92.dp),
             )
         } else {
@@ -302,10 +315,13 @@ private fun WeatherTop(
 private fun HeroWeatherGlyph(
     code: Int,
     isDay: Boolean,
+    animate: Boolean,
     modifier: Modifier = Modifier,
 ) {
     // 静止和横向滑动时保持同一个图标，不再在滑动瞬间换成另一套静态笔触。
-    WeatherGlyph(code = code, isDay = isDay, modifier = modifier)
+    // animate 只在这张卡是当前页时为 true：离屏时停掉无限动画，别让
+    // 不可见的页面还在按帧重绘。
+    WeatherGlyph(code = code, isDay = isDay, animate = animate, modifier = modifier)
 }
 
 @Composable
