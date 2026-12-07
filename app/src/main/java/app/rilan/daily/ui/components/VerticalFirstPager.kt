@@ -50,11 +50,18 @@ private class DragSessionRef(var channel: Channel<Float>? = null, var job: Job? 
 /** 单指行进的轴线：还没到阈值（None）、明显横向（归 Pager）、其余一律竖向。 */
 internal enum class PagerAxis { None, Horizontal, Vertical }
 
-/** 横向要多走 1.5 倍 slop 才有资格翻页：给竖向列表留出先手。 */
-private const val HORIZONTAL_SLOP_FACTOR = 1.5f
+/**
+ * 横向要多走 2 倍 slop 才有资格翻页：给竖向列表留出先手。
+ * 1.5 倍不够——慢速小幅滑动时，手指的横向漂移会先于竖向 slop 凑够 1.5 倍，
+ * 列表还没开始滚就被判成翻页，表现就是「快滑没事、慢慢滑却滑不动」。
+ */
+private const val HORIZONTAL_SLOP_FACTOR = 2.0f
 
 /** 横向位移必须明显占优才判翻页，斜 45° 一律留给列表。 */
-private const val HORIZONTAL_BIAS = 1.6f
+private const val HORIZONTAL_BIAS = 2.0f
+
+/** 横向还要比竖向多走 1.5 倍 slop 的领先量，慢滑的斜向漂移才不会抢走列表。 */
+private const val HORIZONTAL_LEAD_FACTOR = 1.5f
 
 /** 判定为一次 fling 的横向速度阈值（px/s）。 */
 private const val FLING_THRESHOLD = 700f
@@ -63,22 +70,27 @@ private const val FLING_THRESHOLD = 700f
  * 手势仲裁：这段单指拖动到底归竖向列表，还是归左右翻页。
  *
  * 规则（顺序不能换）：
- * 1) 横向先够格就判翻页：横向走到 [horizontalSlop]（默认 1.5 × 竖向 slop）
- *    且明显占优（默认 1.6 倍）。先判横向是因为真实横向滑动常带 10~30px 的
- *    弧线纵向漂移，若先看竖向，一次横向 100px 的滑动会被纵向漂移提前判死；
+ * 1) 横向先够格才判翻页：横向至少走 [horizontalSlop]（默认 2 × 竖向 slop），
+ *    横向超过竖向 [horizontalBias] 倍（默认 2 倍），并且横向比竖向多出
+ *    至少 [horizontalLead]（默认 1.5 × 竖向 slop）的领先量。
+ *    三个条件同时满足才算「用户想翻页」；
  * 2) 横向不够格，再看竖向：竖向到了 [verticalSlop] 就整段放弃，留给上下滑列表；
  * 3) 两个门槛都没到就返回 [PagerAxis.None]，继续累计观察。
  *
- * 效果：dx=100 / dy=10 一定翻页；dx=100 / dy=70 仍然判竖向；
- * dx=12 / dy=12（45°）判竖向；dx=14 / dy=1 继续等 ——
- * 这样「手指只是轻微左右漂移」的上下滑不会被 Pager 抢走，
- * 用户反馈的「信息页热榜滑不动」「总结后内容变长就滑不动」都落在这条规则里。
+ * 为什么加「领先量」：慢速小幅滑动时手指数十个像素的横向漂移会先累积起来，
+ * 只要横向够长、比例够大就判翻页的话，竖向还没到 slop 就被抢走——
+ * 用户看到的是「快速大幅滑动正常，小幅度慢慢滑却滑不动（卡片只横向晃一下又弹回）」。
+ * 要求横向比竖向多走 2 倍 slop 后，这种斜向漂移一律留给列表。
+ *
+ * 效果：dx=100 / dy=10 一定翻页；dx=100 / dy=70 判竖向；
+ * dx=50 / dy=21（斜向慢滑）判竖向；dx=12 / dy=12（45°）判竖向。
  *
  * @param totalX 从按下开始累计的横向位移（px，右正左负）
  * @param totalY 从按下开始累计的纵向位移（px，下正上负）
  * @param verticalSlop 竖向触发阈值，取 [androidx.compose.ui.platform.ViewConfiguration.touchSlop]
- * @param horizontalSlop 横向触发阈值，默认是竖向的 1.5 倍
- * @param horizontalBias 横向相对竖向的最小占优倍数
+ * @param horizontalSlop 横向触发阈值，默认是竖向的 2 倍
+ * @param horizontalBias 横向相对竖向的最小占优倍数，默认 2 倍
+ * @param horizontalLead 横向相对竖向的最小领先量，默认 1.5 × 竖向 slop
  */
 internal fun decidePagerAxis(
     totalX: Float,
@@ -86,10 +98,13 @@ internal fun decidePagerAxis(
     verticalSlop: Float,
     horizontalSlop: Float = verticalSlop * HORIZONTAL_SLOP_FACTOR,
     horizontalBias: Float = HORIZONTAL_BIAS,
+    horizontalLead: Float = verticalSlop * HORIZONTAL_LEAD_FACTOR,
 ): PagerAxis {
     val dx = abs(totalX)
     val dy = abs(totalY)
-    if (dx >= horizontalSlop && dx > dy * horizontalBias) return PagerAxis.Horizontal
+    val leadsHorizontally =
+        dx >= horizontalSlop && dx > dy * horizontalBias && dx - dy >= horizontalLead
+    if (leadsHorizontally) return PagerAxis.Horizontal
     if (dy >= verticalSlop) return PagerAxis.Vertical
     return PagerAxis.None
 }
