@@ -6,11 +6,22 @@ import app.rilan.daily.core.Prefs
 import app.rilan.daily.core.RepeatRule
 import app.rilan.daily.core.ScheduleEvent
 import app.rilan.daily.core.newId
+import app.rilan.daily.data.ScheduleTransfer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executors
 
 private const val UNTITLED_TITLE = "未命名日程"
+
+/** 单次落库的条目上限，与导入上限保持一致。 */
+private const val MAX_EVENTS = 5_000
+
+/** 自动备份间隔：24 小时。 */
+private const val BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000L
+
+/** 内存节流：10 分钟内不重复扫备份目录。 */
+private const val BACKUP_CHECK_INTERVAL_MS = 10 * 60 * 1000L
 
 /**
  * 日程的唯一数据入口。
@@ -20,8 +31,22 @@ private const val UNTITLED_TITLE = "未命名日程"
  */
 class ScheduleStore(context: Context) {
 
-    private val prefs = Prefs(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val prefs = Prefs(appContext)
     private val lock = Any()
+
+    /**
+     * 自动备份单独跑在一条后台线程：写日程发生在主线程，
+     * 几千条日程的 JSON 序列化 + 写文件不能压在主线程上（跨 24h 那一次尤其重）。
+     * 单线程也顺带保证同一秒内的两次备份不会互相覆盖。
+     */
+    private val backupExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "rilan-schedule-backup").apply { isDaemon = true }
+    }
+
+    /** 上次检查「今天是否已经备份过」的时间，纯粹是内存节流，不落盘。 */
+    @Volatile
+    private var lastBackupCheckAt = 0L
 
     private val _events = MutableStateFlow<List<ScheduleEvent>>(emptyList())
 
@@ -93,9 +118,36 @@ class ScheduleStore(context: Context) {
         }
     }
 
+    /**
+     * 用给定列表整体替换（恢复备份用）：先在锁内按 id 去重、normalize，再落库。
+     * 空 id / 重复 id 重新生成；超过 5000 条的部分丢弃。返回真正落库的列表。
+     */
+    fun replaceAll(incoming: List<ScheduleEvent>): List<ScheduleEvent> = synchronized(lock) {
+        val used = HashSet<String>(minOf(incoming.size, MAX_EVENTS) * 2)
+        val prepared = ArrayList<ScheduleEvent>(minOf(incoming.size, MAX_EVENTS))
+        for (event in incoming) {
+            if (prepared.size >= MAX_EVENTS) break
+            var id = event.id.trim()
+            // 空 id 或撞车都要重发，否则恢复出来的两条日程会互相覆盖。
+            while (id.isEmpty() || !used.add(id)) {
+                id = newId()
+            }
+            prepared += normalize(event.copy(id = id))
+        }
+        persist(prepared)
+        _events.value
+    }
+
     fun get(id: String): ScheduleEvent? = _events.value.firstOrNull { it.id == id }
 
     fun snapshot(): List<ScheduleEvent> = _events.value
+
+    /** 启动时补一次「今天还没备份」的检查；失败不影响日程读写。 */
+    fun backupIfDue() {
+        synchronized(lock) {
+            autoBackup(_events.value)
+        }
+    }
 
     // ── 内部实现 ────────────────────────────────────────────────────────────
 
@@ -103,6 +155,27 @@ class ScheduleStore(context: Context) {
         val sorted = sortEvents(list)
         _events.value = sorted
         runCatching { prefs.saveSchedules(sorted) }
+        // 备份不阻塞调用方（主线程 / MCP 线程）；失败也不影响日程本身。
+        val snapshot = sorted
+        runCatching { backupExecutor.execute { autoBackup(snapshot) } }
+    }
+
+    /**
+     * 每日自动备份：列表非空、距上一份备份不足 24 小时就不写；
+     * 内存里再节流 10 分钟，避免连续编辑每次都扫备份目录。
+     * 整段 runCatching —— 备份失败绝不能影响写日程本身。
+     */
+    private fun autoBackup(list: List<ScheduleEvent>) {
+        if (list.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (now - lastBackupCheckAt < BACKUP_CHECK_INTERVAL_MS) return
+        lastBackupCheckAt = now
+        runCatching {
+            val latestAt = ScheduleTransfer.latestBackupSavedAt(appContext)
+            if (latestAt <= 0L || now - latestAt >= BACKUP_INTERVAL_MS) {
+                ScheduleTransfer.saveBackup(appContext, list, now)
+            }
+        }
     }
 
     private fun normalize(event: ScheduleEvent): ScheduleEvent = event.copy(

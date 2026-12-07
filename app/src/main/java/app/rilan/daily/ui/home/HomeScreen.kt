@@ -93,6 +93,7 @@ import app.rilan.daily.core.NewsItem
 import app.rilan.daily.core.NewsSection
 import app.rilan.daily.core.Priority
 import app.rilan.daily.core.ScheduleEvent
+import app.rilan.daily.core.briefTargetNow
 import app.rilan.daily.core.buildDayCounters
 import app.rilan.daily.core.formatHotValue
 import app.rilan.daily.core.relativeTimeLabel
@@ -104,7 +105,6 @@ import app.rilan.daily.ui.components.GlassCard
 import app.rilan.daily.ui.components.GlassDivider
 import app.rilan.daily.ui.components.GlassIconButton
 import app.rilan.daily.ui.components.GlassPill
-import app.rilan.daily.ui.components.LoadingDots
 import app.rilan.daily.ui.components.LoadingLines
 import app.rilan.daily.ui.components.SectionLabel
 import app.rilan.daily.ui.components.TextAction
@@ -117,7 +117,8 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import kotlin.math.absoluteValue
 
-private val PAGE_LABELS = listOf("天气", "简报", "信息", "今天")
+// 简报放在第一张：AI 总结是打开日览后最先要看的东西，天气退到第二张。
+private val PAGE_LABELS = listOf("简报", "天气", "信息", "今天")
 private val DAY_FORMAT = DateTimeFormatter.ofPattern("M月d日")
 private val WEEK_LABELS = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
@@ -228,7 +229,17 @@ fun HomeScreen(
                     },
             ) {
                 when (page) {
-                    0 -> WeatherHero(
+                    0 -> BriefingPage(
+                        state = state,
+                        aiConfigured = aiConfigured,
+                        total = total,
+                        onGenerateBrief = onGenerateBrief,
+                        onOpenAiSettings = onOpenAiSettings,
+                        sheen = 0.46f,
+                        bottomInset = bottomInset,
+                    )
+
+                    1 -> WeatherHero(
                         weather = state.weather,
                         wallpaper = state.wallpaper,
                         loading = state.loading,
@@ -241,16 +252,6 @@ fun HomeScreen(
                         sheen = 0.46f,
                         bottomInset = bottomInset,
                         modifier = Modifier.fillMaxSize(),
-                    )
-
-                    1 -> BriefingPage(
-                        state = state,
-                        aiConfigured = aiConfigured,
-                        total = total,
-                        onGenerateBrief = onGenerateBrief,
-                        onOpenAiSettings = onOpenAiSettings,
-                        sheen = 0.46f,
-                        bottomInset = bottomInset,
                     )
 
                     2 -> NewsPage(
@@ -467,7 +468,7 @@ private fun PageRail(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 第 2 张：今日简报
+// 第 1 张：今日简报
 // ─────────────────────────────────────────────────────────────────────────────
 
 @Composable
@@ -482,6 +483,9 @@ private fun BriefingPage(
 ) {
     val brief = state.dailyBrief
     val insight = state.weatherInsight
+    // 18:00 之后给明天的穿衣建议，其余时间给今天。不要 remember：
+    // 18:00 / 零点心跳会清掉旧卡片触发重组，这里要跟着重算目标日。
+    val briefTarget = briefTargetNow()
     val sources = remember(state.sections) {
         state.sections.flatMap { it.items }.map { it.source }.filter { it.isNotBlank() }.distinct().size
     }
@@ -502,10 +506,14 @@ private fun BriefingPage(
             verticalArrangement = Arrangement.spacedBy(15.dp),
         ) {
             PageHeading(
-                index = "02",
+                index = "01",
                 label = "今日简报",
                 title = "把一天收拢",
-                hint = "天气、信息流和日程，交给 DeepSeek 读一遍",
+                hint = if (briefTarget.isTomorrow) {
+                    "读一遍今天，顺手给出明天的穿衣建议"
+                } else {
+                    "读一遍今天，给出今天的穿衣建议"
+                },
                 trailing = {
                     GlassPill(
                         text = if (aiConfigured) "DeepSeek" else "未连接",
@@ -520,6 +528,8 @@ private fun BriefingPage(
                 brief = brief,
                 aiConfigured = aiConfigured,
                 total = total,
+                forTomorrow = briefTarget.isTomorrow,
+                weatherReady = state.weather?.daily?.isNotEmpty() == true,
                 onGenerate = onGenerateBrief,
                 onOpenSettings = onOpenAiSettings,
             )
@@ -556,6 +566,8 @@ private fun BriefAiPanel(
     brief: app.rilan.daily.core.AiText,
     aiConfigured: Boolean,
     total: Int,
+    forTomorrow: Boolean,
+    weatherReady: Boolean,
     onGenerate: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -588,9 +600,11 @@ private fun BriefAiPanel(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                "今日总览",
+                if (forTomorrow) "今日总览 · 明天穿衣" else "今日总览",
                 style = MaterialTheme.typography.titleSmall,
                 color = RilanColors.Text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -617,7 +631,7 @@ private fun BriefAiPanel(
             Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 LoadingLines(lines = 4)
                 Text(
-                    "DeepSeek 正在读今天收下来的 $total 条内容…",
+                    "DeepSeek 正在读今天的 $total 条内容，并整理${if (forTomorrow) "明天" else "今天"}的穿衣建议…",
                     style = MaterialTheme.typography.bodySmall,
                     color = RilanColors.TextTertiary,
                 )
@@ -659,20 +673,26 @@ private fun BriefAiPanel(
         if (!brief.hasContent && !brief.loading) {
             Text(
                 if (aiConfigured) {
-                    "让 DeepSeek 读一遍今天的信息流、天气和日程，写成一段有主线的总览，再给几条能用的建议。"
+                    if (!weatherReady) {
+                        "还在等目标日的天气预报，拿到后会自动生成；也可以现在手动生成。"
+                    } else {
+                        "打开日览会自动读一遍今天的信息流、天气和日程，写成一段主线，" +
+                            "并给出${if (forTomorrow) "明天" else "今天"}的穿衣建议。"
+                    }
                 } else {
-                    "填一个 DeepSeek API Key，日览就能直接总结今天的日报，不需要再配置外部 MCP。"
+                    "填一个 DeepSeek API Key，日览就能自动总结今天的日报，不需要再配置外部 MCP。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = RilanColors.TextTertiary,
             )
             if (aiConfigured) {
-                BriefGenerateButton(text = "用 DeepSeek 总结今天", onClick = onGenerate)
+                BriefGenerateButton(
+                    text = "立即生成${if (forTomorrow) "明天" else "今天"}的简报",
+                    onClick = onGenerate,
+                )
             } else {
                 BriefGenerateButton(text = "去设置连接 DeepSeek", onClick = onOpenSettings)
             }
-        } else if (!brief.hasContent && brief.loading) {
-            // 生成中不再放按钮，避免重复请求
         }
     }
 }
@@ -1541,7 +1561,7 @@ private fun PageHeading(
                     hint,
                     style = MaterialTheme.typography.labelSmall,
                     color = RilanColors.TextTertiary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

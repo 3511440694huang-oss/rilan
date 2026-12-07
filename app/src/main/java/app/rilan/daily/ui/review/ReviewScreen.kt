@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -124,11 +125,21 @@ fun ReviewScreen(
     summaryMode: SummaryMode = SummaryMode.MCP,
     onModeChange: (SummaryMode) -> Unit = {},
     onGenerateDirect: (SummaryPeriod) -> Unit = {},
+    // 当前周期还没有正文时自动补一份；空实现让接线前后的调用方都能编译。
+    onAutoGeneratePeriod: (SummaryPeriod) -> Unit = {},
 ) {
     val today = LocalDate.now()
     val zone = remember { ZoneId.systemDefault() }
     var selected by rememberSaveable { mutableStateOf(SummaryPeriod.WEEK) }
     var showExport by rememberSaveable { mutableStateOf(false) }
+
+    // 进入回望 / 切换周期时自动补空：只补没有正文的当前周期，旧内容不覆盖。
+    // loading 归零后再试一次，避免快速切周期时后一个周期被前一个生成任务挡掉。
+    LaunchedEffect(selected, summaryMode, deepseekConfigured, records.size, loading) {
+        if (summaryMode == SummaryMode.DEEPSEEK && deepseekConfigured && loading == null) {
+            onAutoGeneratePeriod(selected)
+        }
+    }
 
     // 与 PeriodBody 里的统计 / 时间线用同一套归档规则，导出内容与界面看到的一致。
     val currentPeriodRecords = remember(records, selected, today, zone) {

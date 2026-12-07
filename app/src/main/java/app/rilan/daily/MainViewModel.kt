@@ -15,6 +15,8 @@ import app.rilan.daily.core.ScheduleEvent
 import app.rilan.daily.core.SettingsUiState
 import app.rilan.daily.core.SummaryMode
 import app.rilan.daily.core.SummaryPeriod
+import app.rilan.daily.data.ScheduleBackupInfo
+import app.rilan.daily.data.ScheduleImportResult
 import app.rilan.daily.mcp.McpServerState
 import app.rilan.daily.mcp.McpTestState
 import app.rilan.daily.plugins.SourcePlugin
@@ -93,6 +95,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 周期总结：用 DeepSeek API Key 直连生成，写回与 MCP 相同的 digest。 */
     fun generatePeriodSummaryDirect(period: SummaryPeriod) =
         repo.generatePeriodSummaryDirect(period)
+
+    /** 回望页进入 / 切换周期时补一份空的周期总结；旧内容不覆盖。 */
+    fun maybeAutoGeneratePeriodSummary(period: SummaryPeriod) =
+        repo.maybeAutoGeneratePeriodSummary(period)
+
+    // ── 日程数据：导入 / 导出 / 本机备份 ──────────────────────────────────
+    fun exportSchedulesJson(): String = repo.exportSchedulesJson()
+
+    fun importSchedulesJson(raw: String): ScheduleImportResult = repo.importSchedulesJson(raw)
+
+    fun backupSchedulesNow(): ScheduleBackupInfo = repo.backupSchedulesNow()
+
+    fun restoreLatestScheduleBackup(): ScheduleImportResult = repo.restoreLatestScheduleBackup()
+
+    fun scheduleBackupInfo(): ScheduleBackupInfo = repo.scheduleBackupInfo()
 
     fun testDeepSeek(apiKey: String, model: String) = repo.testDeepSeek(apiKey, model)
 

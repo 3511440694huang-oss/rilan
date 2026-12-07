@@ -190,7 +190,7 @@ private fun WeatherTop(
         Column(Modifier.weight(1f).padding(top = 2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "01",
+                    "02",
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Serif,
                         fontSize = 12.sp,

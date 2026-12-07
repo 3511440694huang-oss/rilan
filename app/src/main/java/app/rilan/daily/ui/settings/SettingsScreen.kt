@@ -2,6 +2,8 @@ package app.rilan.daily.ui.settings
 
 import android.app.TimePickerDialog
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -39,9 +42,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +63,9 @@ import app.rilan.daily.core.AppSettings
 import app.rilan.daily.core.CityResult
 import app.rilan.daily.core.Priority
 import app.rilan.daily.core.SettingsUiState
+import app.rilan.daily.data.ScheduleBackupInfo
+import app.rilan.daily.data.ScheduleImportResult
+import app.rilan.daily.data.ScheduleTransfer
 import app.rilan.daily.ui.components.GlassCard
 import app.rilan.daily.ui.components.GlassDivider
 import app.rilan.daily.ui.components.GlassIconButton
@@ -66,6 +74,13 @@ import app.rilan.daily.ui.components.LoadingDots
 import app.rilan.daily.ui.components.SectionLabel
 import app.rilan.daily.ui.components.TextAction
 import app.rilan.daily.ui.theme.RilanColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Composable
 fun SettingsScreen(
@@ -81,15 +96,116 @@ fun SettingsScreen(
     onOpenExtensions: () -> Unit,
     onRelocate: () -> Unit,
     onAutoLocationChange: (Boolean) -> Unit,
+    scheduleCount: Int,
+    // 传 lambda 而不是值：读备份目录放在进入设置页后的 IO 线程，不在首页重组时扫文件。
+    scheduleBackupInfo: () -> ScheduleBackupInfo,
+    onExportSchedules: () -> String,
+    onImportSchedules: (String) -> ScheduleImportResult,
+    onBackupSchedules: () -> ScheduleBackupInfo,
+    onRestoreSchedules: () -> ScheduleImportResult,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var cityQuery by remember { mutableStateOf("") }
     var confirmClearAi by remember { mutableStateOf(false) }
+    var confirmRestore by remember { mutableStateOf(false) }
+    var backupInfo by remember { mutableStateOf(ScheduleBackupInfo()) }
+    var lastAction by remember { mutableStateOf<String?>(null) }
+    var scheduleBusy by remember { mutableStateOf(false) }
     val settings = state.settings
+
+    // 进入设置页时异步读一次备份信息；「立即备份」成功后用返回值局部刷新。
+    LaunchedEffect(Unit) {
+        backupInfo = withContext(Dispatchers.IO) { scheduleBackupInfo() }
+    }
 
     fun saved() {
         Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 统一的「卡片上留一句 + Toast 提示」，导入导出与备份恢复共用。 */
+    fun report(message: String) {
+        lastAction = message
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    // SAF：导出由系统选择落盘位置，写入放在 IO 线程，失败只提示不抛。
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            scheduleBusy = true
+            val text = withContext(Dispatchers.IO) { onExportSchedules() }
+            if (text.isBlank()) {
+                scheduleBusy = false
+                report("导出失败：没有可写入的数据")
+                return@launch
+            }
+            val count = withContext(Dispatchers.IO) {
+                (ScheduleTransfer.parse(text) as? ScheduleTransfer.ParseResult.Success)
+                    ?.events?.size
+            } ?: scheduleCount
+            val written = withContext(Dispatchers.IO) { ScheduleTransfer.writeToUri(context, uri, text) }
+            scheduleBusy = false
+            val error = written.exceptionOrNull()
+            if (error == null) {
+                report("已导出 $count 条日程")
+            } else {
+                report("导出失败：${error.message ?: "无法写入所选位置"}")
+            }
+        }
+    }
+
+    // SAF：导入先按 5 MB 上限读进来，再交给上层合并；解析失败由上层给 Failure。
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            scheduleBusy = true
+            val read = withContext(Dispatchers.IO) { ScheduleTransfer.readFromUri(context, uri) }
+            val error = read.exceptionOrNull()
+            if (error != null) {
+                scheduleBusy = false
+                report("读取失败：${error.message ?: "无法读取文件"}")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) { onImportSchedules(read.getOrDefault("")) }
+            scheduleBusy = false
+            when (result) {
+                is ScheduleImportResult.Success -> {
+                    val base = "导入完成：新增 ${result.added}，更新 ${result.updated}"
+                    val skipped = if (result.skipped > 0) "，跳过 ${result.skipped}" else ""
+                    val warning = result.warnings.firstOrNull()?.let { "；$it" }.orEmpty()
+                    report("$base$skipped$warning")
+                    backupInfo = withContext(Dispatchers.IO) { scheduleBackupInfo() }
+                }
+                is ScheduleImportResult.Failure -> report("导入失败：${result.message}")
+            }
+        }
+    }
+
+    fun startRestore() {
+        scope.launch {
+            scheduleBusy = true
+            val result = withContext(Dispatchers.IO) { onRestoreSchedules() }
+            scheduleBusy = false
+            when (result) {
+                is ScheduleImportResult.Success -> {
+                    val total = if (result.added + result.updated > 0) {
+                        result.added + result.updated
+                    } else {
+                        result.replaced
+                    }
+                    val warning = result.warnings.firstOrNull()?.let { "；$it" }.orEmpty()
+                    report("已恢复 $total 条$warning")
+                    backupInfo = withContext(Dispatchers.IO) { scheduleBackupInfo() }
+                }
+                is ScheduleImportResult.Failure -> report("恢复失败：${result.message}")
+            }
+        }
     }
 
     LazyColumn(
@@ -339,6 +455,105 @@ fun SettingsScreen(
             }
         }
 
+        // ── 日程数据（导出 / 导入 / 备份 / 恢复） ─────────────────────────────
+        item {
+            GlassCard(Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionLabel("日程数据", RilanColors.Lilac)
+                    Text(
+                        "共 $scheduleCount 条日程 / 生日 / 纪念日 / 倒计时 / 备忘",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RilanColors.TextSecondary,
+                    )
+                    Text(
+                        backupLabel(backupInfo),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RilanColors.TextTertiary,
+                    )
+                    lastAction?.let { action ->
+                        Text(
+                            action,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RilanColors.Jade,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SecondaryButton(
+                            text = "导出",
+                            onClick = {
+                                if (scheduleCount <= 0) {
+                                    report("还没有日程可导出")
+                                } else {
+                                    exportLauncher.launch("日览-日程-${LocalDate.now()}.json")
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !scheduleBusy,
+                        )
+                        SecondaryButton(
+                            text = "导入",
+                            onClick = {
+                                importLauncher.launch(
+                                    arrayOf("application/json", "text/plain", "*/*"),
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !scheduleBusy,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SecondaryButton(
+                            text = "立即备份",
+                            onClick = {
+                                if (scheduleCount <= 0) {
+                                    report("还没有日程可备份")
+                                } else {
+                                    scope.launch {
+                                        scheduleBusy = true
+                                        val info = withContext(Dispatchers.IO) { onBackupSchedules() }
+                                        scheduleBusy = false
+                                        if (info.exists && info.count > 0) {
+                                            backupInfo = info
+                                            report("已备份 ${info.count} 条")
+                                        } else {
+                                            report("备份失败")
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !scheduleBusy,
+                        )
+                        SecondaryButton(
+                            text = "恢复备份",
+                            onClick = {
+                                if (!backupInfo.exists) {
+                                    report("还没有备份可恢复")
+                                } else {
+                                    confirmRestore = true
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !scheduleBusy,
+                        )
+                    }
+                    Text(
+                        "导出 / 导入只在本机读写；应用每天自动备份一份，保留最近 20 份。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RilanColors.TextTertiary,
+                    )
+                }
+            }
+        }
+
         // ── 数据与关于 ───────────────────────────────────────────────────────
         item {
             GlassCard(Modifier.fillMaxWidth()) {
@@ -358,6 +573,19 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (confirmRestore) {
+        ConfirmDialog(
+            title = "恢复备份",
+            text = "会用最近备份覆盖当前日程，恢复前会自动备份当前数据。",
+            confirmText = "恢复",
+            onDismiss = { confirmRestore = false },
+            onConfirm = {
+                confirmRestore = false
+                startRestore()
+            },
+        )
     }
 
     if (confirmClearAi) {
@@ -425,6 +653,8 @@ private fun SecondaryButton(
 ) {
     Box(
         modifier
+            // 点击区至少 48dp；320dp 宽 + 1.15 字号下四个按钮文字都放得下，不换行不裁切。
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0x14FFFFFF))
             .border(0.75.dp, Color(0x24FFFFFF), RoundedCornerShape(14.dp))
@@ -437,6 +667,8 @@ private fun SecondaryButton(
             style = MaterialTheme.typography.labelLarge,
             color = if (enabled) RilanColors.Text else RilanColors.TextTertiary,
             fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -478,4 +710,22 @@ private fun ConfirmDialog(
             TextButton(onClick = onDismiss) { Text("取消", color = RilanColors.TextTertiary) }
         },
     )
+}
+
+/** 备份时间文案用「M月d日 HH:mm」，与日程卡片里的写法保持一致。 */
+private val BACKUP_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日 HH:mm")
+
+/** 「最近备份：12月7日 23:24 · 12 条」；还没有备份时给一句短提示。 */
+private fun backupLabel(info: ScheduleBackupInfo): String {
+    if (!info.exists) return "还没有备份"
+    val stamp = runCatching {
+        Instant.ofEpochMilli(info.savedAt)
+            .atZone(ZoneId.systemDefault())
+            .format(BACKUP_STAMP_FORMAT)
+    }.getOrDefault("")
+    return if (stamp.isBlank()) {
+        "最近备份：${info.count} 条"
+    } else {
+        "最近备份：$stamp · ${info.count} 条"
+    }
 }

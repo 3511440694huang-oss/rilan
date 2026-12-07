@@ -281,6 +281,12 @@ fun RilanRoot(vm: MainViewModel) {
                             vm.setAutoLocation(false)
                         }
                     },
+                    scheduleCount = schedules.size,
+                    scheduleBackupInfo = vm::scheduleBackupInfo,
+                    onExportSchedules = vm::exportSchedulesJson,
+                    onImportSchedules = vm::importSchedulesJson,
+                    onBackupSchedules = vm::backupSchedulesNow,
+                    onRestoreSchedules = vm::restoreLatestScheduleBackup,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -356,6 +362,7 @@ fun RilanRoot(vm: MainViewModel) {
                                 summaryMode = settingsUi.settings.summaryMode,
                                 onModeChange = vm::setSummaryMode,
                                 onGenerateDirect = vm::generatePeriodSummaryDirect,
+                                onAutoGeneratePeriod = vm::maybeAutoGeneratePeriodSummary,
                             )
                             MainTab.EXTENSIONS -> ExtensionsScreen(
                                 mcpState = mcpState,
