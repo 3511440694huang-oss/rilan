@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -86,6 +87,8 @@ internal fun WeatherHero(
     bottomInset: Dp = 96.dp,
     animateGlyph: Boolean = true,
     modifier: Modifier = Modifier,
+    /** 竖滚位置由 HomeScreen 持有：切 tab 回来不回到顶部；默认值保持旧调用方不变。 */
+    scrollState: ScrollState = rememberScrollState(),
 ) {
     GlassCard(
         modifier = modifier.fillMaxSize(),
@@ -99,7 +102,7 @@ internal fun WeatherHero(
             Column(
                 Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
                     .padding(start = 20.dp, end = 20.dp, top = 38.dp, bottom = bottomInset),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {

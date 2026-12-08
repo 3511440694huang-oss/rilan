@@ -9,6 +9,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -24,7 +25,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
@@ -141,6 +142,46 @@ private fun cardBottomInset(): Dp =
 
 /** 入场动画是否已经播过：放在进程级，切 tab 回来不再重播。 */
 private var homeIntroPlayed = false
+
+/**
+ * 四页的滚动位置，放在进程级。
+ *
+ * 为什么不放在 `rememberSaveable` 里：底部 tab 是
+ * `AnimatedContent(targetState = tab) { when (tab) { ... } }`（RilanRoot.kt），
+ * 切走的 tab 在退场动画结束后整棵子树被销毁，`rememberSaveable` 会在那一刻 unregister，
+ * SaveableStateRegistry 里不再留下这个 key 的 provider，切回来只能重新 init(0)。
+ * 没有 `SaveableStateHolder` 在外面包一层，`rememberSaveable` 在这个位置是
+ * 「看起来能存、实际不存」——之前简报 / 今天页的 `ScrollState.Saver` 就是这么失效的。
+ * （Manifest 的 configChanges 已经吞掉旋转，它实际只覆盖进程被杀后的重建。）
+ *
+ * 所以这里直接持有状态对象本身：HomeScreen 被销毁重建时复用同一批实例，
+ * LazyListState / ScrollState 在第一次布局时就已经在原位置，不存在
+ * 「先画一帧顶部、再用 LaunchedEffect 跳回去」的两段式，没有闪烁。
+ * 另外 LazyListState 自己按 item key 记着首个可见项，列表插入新条目后
+ * 重新挂载也会重新定位到原来那条，比只存 index 更稳。
+ *
+ * 数量上界：3 条固定页 + 信息流每个分类 1 条，都是几百字节的小对象，不构成泄漏。
+ */
+private class HomeScrollState {
+    /** 简报页：整页一个 Column，一条竖向 ScrollState。 */
+    val briefing = ScrollState(0)
+
+    /** 天气页：卡片内容比一屏长，切 tab 回来也要停在原处。 */
+    val weather = ScrollState(0)
+
+    /** 今天页。 */
+    val today = ScrollState(0)
+
+    /** 信息流：按分类各一份，「全部」用 ALL 当 key，各分类位置互不串。 */
+    // 用并发 Map：组合期可能被并发的 measure/composition 线程同时取同一分类，
+    // 普通 HashMap 的 getOrPut 在扩容时会读到半成品。对象都很小，锁开销可忽略。
+    private val feeds = java.util.concurrent.ConcurrentHashMap<String, LazyListState>()
+
+    fun feed(category: Category?): LazyListState =
+        feeds.computeIfAbsent(category?.name ?: "ALL") { LazyListState() }
+}
+
+private val homeScroll = HomeScrollState()
 
 @Composable
 fun HomeScreen(
@@ -256,6 +297,8 @@ fun HomeScreen(
                         onOpenAiSettings = onOpenAiSettings,
                         sheen = 0.46f,
                         bottomInset = bottomInset,
+                        // 竖向位置跟着进程走，切 tab / 翻页回来都在原处。
+                        scrollState = homeScroll.briefing,
                     )
 
                     1 -> WeatherHero(
@@ -274,6 +317,7 @@ fun HomeScreen(
                         // 不再让不可见的图标按帧重绘、和列表抢帧预算。
                         animateGlyph = pager.settledPage == 1 && !pager.isScrollInProgress,
                         modifier = Modifier.fillMaxSize(),
+                        scrollState = homeScroll.weather,
                     )
 
                     2 -> NewsPage(
@@ -288,6 +332,8 @@ fun HomeScreen(
                         onRefresh = onRefresh,
                         sheen = 0.46f,
                         bottomInset = bottomInset,
+                        // 每个分类一份 LazyListState，切分类后回来不会重置到顶部。
+                        feedScroll = homeScroll::feed,
                     )
 
                     else -> TodayPage(
@@ -295,6 +341,7 @@ fun HomeScreen(
                         onOpenSchedule = onOpenSchedule,
                         sheen = 0.46f,
                         bottomInset = bottomInset,
+                        scrollState = homeScroll.today,
                     )
                 }
             }
@@ -506,6 +553,8 @@ private fun BriefingPage(
     onOpenAiSettings: () -> Unit,
     sheen: Float,
     bottomInset: Dp,
+    /** 提升到 HomeScreen：切 tab 回来后页内位置不丢。 */
+    scrollState: ScrollState,
 ) {
     // 18:00 之后给明天的穿衣建议，其余时间给今天。不要 remember：
     // 18:00 / 零点心跳会清掉旧卡片触发重组，这里要跟着重算目标日。
@@ -525,7 +574,8 @@ private fun BriefingPage(
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) })
+                // 状态来自 HomeScreen：本页唯一的竖向滚动容器，底部留白仍是 bottomInset。
+                .verticalScroll(scrollState)
                 .padding(start = 20.dp, end = 20.dp, top = 38.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(15.dp),
         ) {
@@ -808,6 +858,8 @@ private fun NewsPage(
     onRefresh: () -> Unit,
     sheen: Float,
     bottomInset: Dp,
+    /** 分类 -> 该分类自己的列表位置。「全部」也占一条。 */
+    feedScroll: (Category?) -> LazyListState,
 ) {
     val active = sections.firstOrNull { it.category == selected }
     var categoriesExpanded by rememberSaveable { mutableStateOf(false) }
@@ -872,6 +924,9 @@ private fun NewsPage(
                     .weight(1f)
                     .fillMaxWidth(),
                 transitionSpec = {
+                    // 两段内容都是 fillMaxSize、父级高度由 weight(1f) 定死，尺寸本来就相同。
+                    // 不用 sizeTransform = null：它同时会丢掉 AnimatedContent 的 clip，
+                    // 退场内容上滑时会画到筛选行外面。保留默认 SizeTransform。
                     (fadeIn(tween(230)) + slideInVertically(tween(270)) { it / 18 }) togetherWith
                         (fadeOut(tween(140)) + slideOutVertically(tween(180)) { -it / 24 })
                 },
@@ -889,6 +944,8 @@ private fun NewsPage(
 
                 LazyColumn(
                     Modifier.fillMaxSize(),
+                    // 状态跟着分类走：这个分类上次停在哪，切回来就从哪继续。
+                    state = feedScroll(category),
                     contentPadding = PaddingValues(bottom = bottomInset),
                 ) {
                     if (!error.isNullOrBlank()) {
@@ -1190,6 +1247,8 @@ private fun TodayPage(
     onOpenSchedule: () -> Unit,
     sheen: Float,
     bottomInset: Dp,
+    /** 提升到 HomeScreen：切 tab 回来后页内位置不丢。 */
+    scrollState: ScrollState,
 ) {
     val today = remember { LocalDate.now() }
     val todayEvents = remember(events, today) {
@@ -1224,7 +1283,8 @@ private fun TodayPage(
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) })
+                // 状态来自 HomeScreen：本页唯一的竖向滚动容器，底部留白仍是 bottomInset。
+                .verticalScroll(scrollState)
                 .padding(start = 20.dp, end = 20.dp, top = 38.dp, bottom = bottomInset),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {

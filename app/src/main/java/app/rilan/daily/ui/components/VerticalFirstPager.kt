@@ -1,3 +1,28 @@
+/*
+ * 为什么手势仲裁放在 PointerEventPass.Initial
+ * ───────────────────────────────────────────────────────────────────────────
+ * Compose 把同一帧的指针事件按 Initial → Main → Final 三趟分发给 Modifier 链，
+ * 只有 Initial 是「父级先于子级」：外层 VerticalFirstPager 的 pointerInput 会先看到
+ * 每一个 down / move / up。
+ *
+ * 旧实现把仲裁放在 Main。Main 是「子级先于父级」，等父级读到事件时，页面里的
+ * LazyColumn / verticalScroll 已经开始竖向拖拽了；父级这时再 consume，取消不了子级
+ * 已经建立的拖拽会话，结果是「一边翻页一边竖向滚动，抬手时页面又被 spring 拽回半页」。
+ *
+ * 换到 Initial 之后：
+ * 1) 判横向的那一帧立刻 consume，子列表在随后的 Main pass 读到 isConsumed = true，
+ *    它的 awaitTouchSlopOrCancellation 直接返回 null，整段手势根本不会启动；
+ * 2) 判竖向则一个事件都不消费、直接退出，整段手势原封不动交给子列表，
+ *    列表的竖向拖拽不会因为外层多看一眼而变慢、也不会丢手；
+ * 3) 全程只有一个裁决者，不需要「交还」「抢占」这类补丁，也不会两边同时跑。
+ *
+ * 正因为不再有子级抢跑，横向门槛可以回落一半到 1.5 × slop：既不会被竖向列表抢走，
+ * 也不需要靠 2 × slop 这种大阈值兜底（大阈值会让「想翻页却几乎不动」）。
+ * 位移也不再经 Channel + scroll(MutatePriority.UserInput) 异步搬运，
+ * 直接用 PagerState.dispatchRawDelta(-dx) 同步落账：没有协程调度、没有锁、没有 join，
+ * 手指走多少页面就动多少。
+ */
+
 @file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 
 package app.rilan.daily.ui.components
@@ -24,7 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -35,83 +60,61 @@ import kotlin.math.roundToInt
 // 竖向优先的横向 Pager
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** 只持有吸附动画的 Job：普通对象，不进 Snapshot，写入不触发重组。 */
-private class SettleJobRef(var job: Job? = null)
-
 /**
- * 拖拽期间的 UserInput 滚动会话。
+ * 只持有「上一次吸附动画」的 Job：普通对象，不进 Snapshot。
  *
- * 位移通过 [channel] 逐个交给 [job] 里的 `scroll(MutatePriority.UserInput)`：
- * 只有真的在 scroll 会话里，`isScrollInProgress` 才为 true，
- * 也才能抢占取消 PageRail 正在跑的程序化翻页（Default 优先级）。
- * 同样是普通对象，手势里频繁读写不触发重组。
+ * 手势里每次按下都要读写它，写 Snapshot 会让整个 VerticalFirstPager 重组；
+ * 而它本身没有任何需要参与组合的语义，放普通对象里就够了。
  */
-private class DragSessionRef(var channel: Channel<Float>? = null, var job: Job? = null)
+private class SettleJobSlot(var job: Job? = null)
 
 /** 单指行进的轴线：还没到阈值（None）、明显横向（归 Pager）、其余一律竖向。 */
 internal enum class PagerAxis { None, Horizontal, Vertical }
 
 /**
- * 横向要多走 2 倍 slop 才有资格翻页：给竖向列表留出先手。
- * 1.5 倍不够——慢速小幅滑动时，手指的横向漂移会先于竖向 slop 凑够 1.5 倍，
- * 列表还没开始滚就被判成翻页，表现就是「快滑没事、慢慢滑却滑不动」。
+ * 横向门槛：1.5 × 竖向 slop。
+ *
+ * Initial pass 里父级先看到事件、判横向立刻 consume，子列表在 Main 根本起不来，
+ * 所以不需要旧实现那种 2 × slop 的大阈值兜底；阈值越大，「手指在动、页面不动」的感受越强。
  */
-private const val HORIZONTAL_SLOP_FACTOR = 2.0f
+private const val HORIZONTAL_SLOP_FACTOR = 1.5f
 
-/** 横向位移必须明显占优才判翻页，斜 45° 一律留给列表。 */
-private const val HORIZONTAL_BIAS = 2.0f
-
-/** 横向还要比竖向多走 1.5 倍 slop 的领先量，慢滑的斜向漂移才不会抢走列表。 */
-private const val HORIZONTAL_LEAD_FACTOR = 1.5f
+/** 横向位移必须比竖向多出 1.5 倍才算占优：斜 45° 一律留给列表。 */
+private const val HORIZONTAL_BIAS = 1.5f
 
 /** 判定为一次 fling 的横向速度阈值（px/s）。 */
 private const val FLING_THRESHOLD = 700f
 
 /**
- * 收尾 spring：拖拽翻页抬手后的正常吸附。
+ * 收尾吸附 spring。
+ *
+ * 所有收尾（一次完整翻页、就近吸回、多指 / 系统取消）都走这一档：
+ * 没有 Channel 会话要等待，读到的就是当前偏移，不需要再分「快速」「正常」两档。
  */
 private val PageSettleSpec: AnimationSpec<Float> =
     spring(stiffness = 360f, dampingRatio = 0.86f)
 
 /**
- * 短距离收尾 spring：多指按下、把翻页交还给列表、以及被打断的吸附都只走很短的距离，
- * 用更硬、回弹更小的 spring 收回去，减少「被吸一下再弹回」的感觉。
- *
- * 不加 visibilityThreshold：`animateScrollToPage` 的动画量是像素偏移，
- * 提前结束会留下不到 1px 的缝隙，`settledPage` 可能迟迟不更新，反而更容易看出不对。
- */
-private val QuickSettleSpec: AnimationSpec<Float> =
-    spring(stiffness = 520f, dampingRatio = 0.9f)
-
-/** 收尾吸附用哪档 spring：quick 只用于「不是一次完整翻页」的收回。 */
-private fun settleSpec(quick: Boolean): AnimationSpec<Float> =
-    if (quick) QuickSettleSpec else PageSettleSpec
-
-/**
  * 手势仲裁：这段单指拖动到底归竖向列表，还是归左右翻页。
  *
  * 规则（顺序不能换）：
- * 1) 横向先够格才判翻页：横向至少走 [horizontalSlop]（默认 2 × 竖向 slop），
- *    横向超过竖向 [horizontalBias] 倍（默认 2 倍），并且横向比竖向多出
- *    至少 [horizontalLead]（默认 1.5 × 竖向 slop）的领先量。
- *    三个条件同时满足才算「用户想翻页」；
+ * 1) 横向够格才判翻页：横向至少走 [horizontalSlop]（默认 1.5 × 竖向 slop），
+ *    且横向超过竖向的 [horizontalBias] 倍（默认 1.5 倍）；
  * 2) 横向不够格，再看竖向：竖向到了 [verticalSlop] 就整段放弃，留给上下滑列表；
  * 3) 两个门槛都没到就返回 [PagerAxis.None]，继续累计观察。
  *
- * 为什么加「领先量」：慢速小幅滑动时手指数十个像素的横向漂移会先累积起来，
- * 只要横向够长、比例够大就判翻页的话，竖向还没到 slop 就被抢走——
- * 用户看到的是「快速大幅滑动正常，小幅度慢慢滑却滑不动（卡片只横向晃一下又弹回）」。
- * 要求横向比竖向多走 2 倍 slop 后，这种斜向漂移一律留给列表。
+ * 因为仲裁在 Initial pass、父级先手，横向一判就能 consume，子列表不会已经偷跑，
+ * 所以门槛只需压住「斜向漂移」，不需要再额外要求「横向比竖向多走 1.5 × slop」的领先量。
  *
- * 效果：dx=100 / dy=10 一定翻页；dx=100 / dy=70 判竖向；
- * dx=50 / dy=21（斜向慢滑）判竖向；dx=12 / dy=12（45°）判竖向。
+ * 效果（slop = 10）：dx=100 / dy=10 翻页；dx=15 / dy=0 正好够格也翻页；
+ * dx=30 / dy=20（正好 1.5 : 1）判竖向；dx=15 / dy=10.7（1 : 0.71）判竖向；
+ * dx=12 / dy=12（45°）判竖向；dx=14 / dy=9 继续观察。
  *
  * @param totalX 从按下开始累计的横向位移（px，右正左负）
  * @param totalY 从按下开始累计的纵向位移（px，下正上负）
  * @param verticalSlop 竖向触发阈值，取 [androidx.compose.ui.platform.ViewConfiguration.touchSlop]
- * @param horizontalSlop 横向触发阈值，默认是竖向的 2 倍
- * @param horizontalBias 横向相对竖向的最小占优倍数，默认 2 倍
- * @param horizontalLead 横向相对竖向的最小领先量，默认 1.5 × 竖向 slop
+ * @param horizontalSlop 横向触发阈值，默认 1.5 × 竖向 slop
+ * @param horizontalBias 横向相对竖向的最小占优倍数，默认 1.5 倍
  */
 internal fun decidePagerAxis(
     totalX: Float,
@@ -119,30 +122,27 @@ internal fun decidePagerAxis(
     verticalSlop: Float,
     horizontalSlop: Float = verticalSlop * HORIZONTAL_SLOP_FACTOR,
     horizontalBias: Float = HORIZONTAL_BIAS,
-    horizontalLead: Float = verticalSlop * HORIZONTAL_LEAD_FACTOR,
 ): PagerAxis {
     val dx = abs(totalX)
     val dy = abs(totalY)
-    val leadsHorizontally =
-        dx >= horizontalSlop && dx > dy * horizontalBias && dx - dy >= horizontalLead
-    if (leadsHorizontally) return PagerAxis.Horizontal
+    if (dx >= horizontalSlop && dx > dy * horizontalBias) return PagerAxis.Horizontal
     if (dy >= verticalSlop) return PagerAxis.Vertical
     return PagerAxis.None
 }
 
 /**
- * 翻页进行中，这一事件是否该把整段手势交还给子列表。
+ * 收尾时用哪个速度：只有「真的在跟手、且没被多指 / 系统取消打断」才去读速度。
  *
- * 为什么需要它：Compose 的 Main pass 是「子先父后」，子列表消费本事件时我们已经
- * 在下一帧才能看到（isConsumed 由子级写入、父级读到 true）。父级再也无法取消
- * 子列表已经开始的竖向拖拽，唯一正确的做法是立刻停止翻页、就近吸附——
- * 否则就是「一边翻页一边竖滚，抬手又被 spring 拽回」。
- *
- * @param dragging 这段手势是否已经判给翻页
- * @param consumed 本事件是否被子列表消费
+ * 被打断的手势速度必须归零：cancel 事件带的是上一帧的瞬时速度，
+ * 拿它去 fling 会把页面甩出去，而用户其实是被返回手势 / 第二根手指打断了。
+ * [trackedVelocityX] 用 lambda 传：被判定为打断时连 VelocityTracker 都不读
+ * （合成的 cancel 事件会和上一帧共用时间戳，读它没有意义）。
  */
-internal fun shouldHandBackToChild(dragging: Boolean, consumed: Boolean): Boolean =
-    dragging && consumed
+internal fun releaseVelocity(
+    dragging: Boolean,
+    interrupted: Boolean,
+    trackedVelocityX: () -> Float,
+): Float = if (dragging && !interrupted) trackedVelocityX() else 0f
 
 /**
  * 抬手后该吸附到第几页。
@@ -174,23 +174,25 @@ internal fun settleTargetPage(
  *
  * 背景：HorizontalPager 自带的手势是「横向 slop 先到先赢」。首页四张卡里
  * 「简报」「信息」两页都有竖向列表，用户上下滑时手指难免带一点横向漂移，
- * Pager 会抢先接管整段手势，列表完全不动；用 DeepSeek 总结后内容变长、
- * 用户开始频繁上下滑，撞上这个问题的概率也就更高。
+ * Pager 会抢先接管整段手势，列表完全不动。
  *
  * 这里把 Pager 自带手势关掉（`userScrollEnabled = false`），由外层 pointerInput
- * 完全接管翻页：逐帧累计位移，按 [decidePagerAxis] 只判一次轴向——
- * - 横向走到 1.5 × slop 且明显占优才判翻页：立刻开一段
- *   `scroll(MutatePriority.UserInput)` 会话，后续位移经 Channel 逐个 scrollBy 进去。
- *   只有真在会话里 `isScrollInProgress` 才为 true，PageRail 正在跑的程序化翻页
- *   也会被 UserInput 抢占取消，不会出现两段位移叠加的抖动；
- * - 横向不够格、竖向到了 touch slop：整段手势放弃，不消费一个事件，全留给子列表；
- * - 抬手/取消：关 Channel、等 UserInput 会话退场（最后一个位移落账），
- *   再按 [settleTargetPage] 吸附到整页，只用一个 spring，不额外加动画。
+ * 在 **Initial pass** 完全接管翻页（原因见文件顶部）：
+ * - 逐帧累计位移，按 [decidePagerAxis] 只判一次轴向；
+ * - 判横向：立刻 consume，并用 [PagerState.dispatchRawDelta] 同步搬运位移——
+ *   判轴前累计的位移一次补齐，之后每个事件直接落账，没有 Channel、没有协程调度；
+ * - 判竖向：一个事件都不消费，直接退出，整段手势交给子列表；
+ * - 抬手 / 多指 / 系统取消：按 [settleTargetPage] 吸附到整页，
+ *   速度用 [releaseVelocity] 过滤（被打断时归零），动画只有一档 spring。
  *
  * 两点约定：
  * - 缩放/透明度动画仍在调用方的 graphicsLayer 里读 `pager.currentPage` 与
  *   `currentPageOffsetFraction`，这里只搬运位移，不引入额外重组。
- * - 程序化翻页（PageRail 的 `animateScrollToPage`）不经过这个手势，照常可用。
+ * - 程序化翻页（PageRail 的 `animateScrollToPage`）走 MutatorMutex，而
+ *   dispatchRawDelta 不进 mutex；所以判横向时要先占住一个
+ *   `scroll(MutatePriority.UserInput)` 的空调度会话：它会取消正在跑的翻页动画，
+ *   并让 isScrollInProgress 在拖拽期间为 true（图标动画暂停、settledPage 不提前变）。
+ *   位移仍用 dispatchRawDelta 同步落账，抬手时先关会话再吸附。
  *
  * @param enabled 为 false（或页数 ≤ 1）时不挂手势，只把 Pager 原样包起来
  */
@@ -204,27 +206,20 @@ fun VerticalFirstPager(
     content: @Composable (page: Int) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    // 当前这段吸附动画：新手势开始前取消，避免两次 animateScrollToPage 叠加抖动。
-    // 用普通对象持有而不是 Snapshot 状态：手势里每次按下/抬手都会写它，
-    // 写 Snapshot 会让整个 VerticalFirstPager 重组，翻页期间白白多一层开销。
-    val settle = remember { SettleJobRef() }
-    // 拖拽期间的 UserInput 滚动会话，同样是普通对象。
-    val drag = remember { DragSessionRef() }
+    // 当前这段吸附动画：新手势按下时取消，避免两段 animateScrollToPage 叠加。
+    // 普通对象持有，写它不触发重组。
+    val settleSlot = remember { SettleJobSlot() }
     val swipeEnabled = enabled && state.pageCount > 1
 
     Box(
         modifier = if (swipeEnabled) {
             modifier.pointerInput(state, swipeEnabled) {
-                // 收尾吸附统一入口：
-                // - 一次完整翻页用 PageSettleSpec（360/0.86），保持原来的柔和吸附；
-                // - 「没翻成页 / 被列表接管 / 多指中断」只走了几十像素，用 QuickSettleSpec
-                //   更快收回，减少「被吸一下再弹回」的感觉。两者都不改动画距离。
-                fun snapBack(quick: Boolean, velocityX: Float, sessionJob: Job?) {
-                    settle.job?.cancel()
-                    settle.job = scope.launch {
-                        // 先等 UserInput 会话释放 mutex、最后一个位移落账，再读页码：
-                        // 提前读会按旧位置算目标页，吸附动画起点就会抖一下。
-                        sessionJob?.join()
+                // 收尾吸附统一入口：取消上一段，按当前偏移 + 速度吸到整页。
+                // 没有 UserInput 会话要 join，读到的 currentPage / offsetFraction
+                // 就是手指抬起那一刻的真实位置。
+                fun settle(velocityX: Float) {
+                    settleSlot.job?.cancel()
+                    settleSlot.job = scope.launch {
                         val target = settleTargetPage(
                             currentPage = state.currentPage,
                             offsetFraction = state.currentPageOffsetFraction,
@@ -233,116 +228,111 @@ fun VerticalFirstPager(
                         )
                         state.animateScrollToPage(
                             page = target,
-                            animationSpec = settleSpec(quick),
+                            animationSpec = PageSettleSpec,
                         )
                     }
                 }
 
                 awaitEachGesture {
+                    // Initial pass：父级比子级先看到事件，这是整套仲裁成立的前提。
                     val down = awaitFirstDown(
                         requireUnconsumed = false,
-                        pass = PointerEventPass.Main,
+                        pass = PointerEventPass.Initial,
                     )
+                    // 上一次吸附还在跑就先按停：否则两段动画会叠加，
+                    // 而且本次手势结束后要负责把它吸回整页（见 finally）。
+                    val interruptedSettle = settleSlot.job?.isActive == true
+                    settleSlot.job?.cancel()
+                    settleSlot.job = null
+
                     val tracker = VelocityTracker().apply {
                         addPosition(down.uptimeMillis, down.position)
                     }
                     val pointerId = down.id
                     var totalX = 0f
                     var totalY = 0f
+                    var axis = PagerAxis.None
                     var dragging = false
-                    // 多指按下：不再跟手，只做就近吸附。
-                    var snapOnly = false
-                    // 翻页中途被竖向列表接管：同样只做就近吸附。
-                    var handedBack = false
+                    // 多指 / 系统取消：不再跟手、不再累计，只按当前偏移就近吸附。
+                    var interrupted = false
+                    // 占住 Pager 的滚动优先级：取消外部翻页动画，并让
+                    // isScrollInProgress 在拖拽期间为 true（图标动画暂停、页面不提前 settle）。
+                    var dragSession: Job? = null
 
                     try {
                         while (true) {
-                            // Main pass：子级（LazyColumn / verticalScroll）先处理，
-                            // 它消费过的位移我们一眼就能看到，绝不会跟它抢。
-                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            // 多指按下：立刻停止跟手，速度按 0 处理。
                             if (event.changes.size > 1) {
-                                snapOnly = true
+                                interrupted = true
                                 break
                             }
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                // 指针在事件里消失（系统回收 / 窗口切换）：不能拿旧速度甩。
+                                interrupted = true
+                                break
+                            }
+                            // 系统取消（无障碍 / 返回手势）不会抛异常，而是合成一个
+                            // pressed = false、且「已被预先消费」的事件；据此和真人抬手区分。
+                            val consumedBySystem = change.isConsumed
                             tracker.addPosition(change.uptimeMillis, change.position)
+                            val delta = change.positionChangeIgnoreConsumed()
 
-                            if (!dragging) {
-                                if (change.isConsumed) break // 子列表已经接管，这段手势不归 Pager
-                                totalX += change.positionChangeIgnoreConsumed().x
-                                totalY += change.positionChangeIgnoreConsumed().y
-                                when (decidePagerAxis(totalX, totalY, viewConfiguration.touchSlop)) {
-                                    PagerAxis.Vertical -> {
-                                        // 上一次翻页吸附若还在跑，竖向拖动期间 Pager offset
-                                        // 每帧变化，两页全屏卡会跟着每帧失效重绘。先收掉它，
-                                        // 并立刻吸回最近整页，绝不把页面停在半途。
-                                        if (settle.job?.isActive == true) {
-                                            snapBack(quick = true, velocityX = 0f, sessionJob = null)
-                                        }
-                                        break // 让给上下滑列表
-                                    }
-                                    PagerAxis.Horizontal -> {
-                                        settle.job?.cancel()
-                                        // 旧会话先收摊：关 Channel 让它的滚动循环退出，
-                                        // 再 cancel 兜底，避免两段会话同时往 Pager 喂位移。
-                                        drag.channel?.close()
-                                        drag.job?.cancel()
-                                        val channel = Channel<Float>(Channel.UNLIMITED)
-                                        drag.channel = channel
-                                        drag.job = scope.launch {
+                            when (axis) {
+                                PagerAxis.None -> {
+                                    totalX += delta.x
+                                    totalY += delta.y
+                                    axis = decidePagerAxis(totalX, totalY, viewConfiguration.touchSlop)
+                                    if (axis == PagerAxis.Horizontal) {
+                                        dragging = true
+                                        // 先占住 UserInput 优先级：抢掉 PageRail 可能正在跑的
+                                        // animateScrollToPage，并让 isScrollInProgress = true。
+                                        dragSession = scope.launch {
                                             try {
                                                 state.scroll(MutatePriority.UserInput) {
-                                                    for (delta in channel) {
-                                                        scrollBy(delta)
-                                                    }
+                                                    awaitCancellation()
                                                 }
                                             } catch (_: CancellationException) {
-                                                // 被更高优先级的 scroll 抢占（或被下一次拖拽取消）：
-                                                // 正常退场，抬手后仍按当前位置 settle。
+                                                // 抬手/取消时正常退场。
                                             }
                                         }
-                                        // 判轴之前累计的位移先补进去，页面不落后手指。
-                                        channel.trySend(-totalX)
-                                        dragging = true
+                                        // 判轴之前累计的位移一次补齐，页面不落后手指。
+                                        state.dispatchRawDelta(-totalX)
                                         change.consume()
                                     }
-
-                                    PagerAxis.None -> Unit
                                 }
-                            } else {
-                                // Main pass 是「子先父后」：子列表若在同一事件里消费了，
-                                // 说明它已经开始竖向拖拽。此时再 consume 也阻止不了它，
-                                // 只会让「翻页 + 竖滚」同时跑、抬手被 spring 拽回。
-                                // 所以立刻交还：关 Channel 结束 UserInput 会话，走就近吸附。
-                                if (shouldHandBackToChild(dragging = true, consumed = change.isConsumed)) {
-                                    handedBack = true
-                                    break
+                                // 判竖向：一个事件都不消费，整段手势归子列表。
+                                PagerAxis.Vertical -> break
+                                PagerAxis.Horizontal -> {
+                                    // 手指左移 dx < 0 → 下一页，所以取负。
+                                    state.dispatchRawDelta(-delta.x)
+                                    change.consume()
                                 }
-                                change.consume()
-                                // 手指左移 dx < 0 → 下一页，所以取负，交给 UserInput 会话。
-                                drag.channel?.trySend(
-                                    -change.positionChangeIgnoreConsumed().x,
-                                )
                             }
 
-                            if (!change.pressed) break
+                            if (!change.pressed) {
+                                if (consumedBySystem) interrupted = true
+                                break
+                            }
                         }
+                    } catch (ce: CancellationException) {
+                        // 指针输入协程被取消（例如手势被系统回收）：按就近吸附收尾，
+                        // 绝不让页面停在半页；取消语义照常向上传递。
+                        interrupted = true
+                        throw ce
                     } finally {
-                        // 正常抬手也好、手势协程被取消也好，Channel 必须关：
-                        // 否则拖拽协程会一直挂在 for (delta in channel) 上等永远不来的位移。
-                        drag.channel?.close()
-                        drag.channel = null
-                    }
-
-                    if (dragging) {
-                        val velocityX = if (snapOnly || handedBack) 0f else tracker.calculateVelocity().x
-                        val sessionJob = drag.job
-                        drag.job = null
-                        snapBack(
-                            quick = snapOnly || handedBack,
-                            velocityX = velocityX,
-                            sessionJob = sessionJob,
-                        )
+                        // 先释放 UserInput 会话：animateScrollToPage 走同一把 mutex，
+                        // 会话不放会让吸附动画排队到下次手势之后。
+                        dragSession?.cancel()
+                        dragSession = null
+                        if (dragging || interruptedSettle) {
+                            settle(
+                                velocityX = releaseVelocity(dragging, interrupted) {
+                                    tracker.calculateVelocity().x
+                                },
+                            )
+                        }
                     }
                 }
             }

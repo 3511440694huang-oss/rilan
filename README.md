@@ -34,12 +34,12 @@
 ## 下载
 
 - 最新 Release：[github.com/3511440694huang-oss/rilan/releases](https://github.com/3511440694huang-oss/rilan/releases)
-- 当前版本：`rilan-1.9.4.apk`（6.3 MB）
-- SHA-256：`a2615691a5519a3008fe118832398c8b3711abd7d7a52287706682eb5a65cf11`
+- 当前版本：`rilan-1.9.5.apk`（6.3 MB）
+- SHA-256：`c235d2b955c22c32ab6b4037addc604d3c94f4ea050af554eeb9aa07ec7c77bd`
 
 ## 安装
 
-1. 下载 `rilan-1.9.4.apk`，允许「安装未知来源应用」后安装。
+1. 下载 `rilan-1.9.5.apk`，允许「安装未知来源应用」后安装。
 2. 首次启动会说明定位用途并请求权限；拒绝也不影响信息流、日程与回望，只是天气改用城市名手动指定。
 3. Android 13 及以上，打开「今日简报」通知开关时会请求通知权限；没有权限时通知静默跳过，不会崩溃。
 4. 想让每日通知或 MCP 在开机后自动恢复，可打开「扩展 → 更多 → 开机自启动」；
@@ -265,13 +265,31 @@ bash build.sh :app:testDebugUnitTest :app:assembleRelease
 
 ## 构建信息
 
-- 版本：1.9.4（versionCode 22）
-- APK：`rilan-1.9.4.apk`，6,627,660 字节
-- APK SHA-256：`a2615691a5519a3008fe118832398c8b3711abd7d7a52287706682eb5a65cf11`
+- 版本：1.9.5（versionCode 23）
+- APK：`rilan-1.9.5.apk`，6,628,596 字节
+- APK SHA-256：`c235d2b955c22c32ab6b4037addc604d3c94f4ea050af554eeb9aa07ec7c77bd`
 - 签名证书 SHA-256：`1dde9d980f62b715f29c20b421063f1d3d796085adf7de7e9907dd16d845bcbd`（与 1.6.0 相同）
-- 单元测试：124/124 通过（日程重复与生日跨年 9、数日子 15、插件解析 6、MCP 协议与鉴权 6、DeepSeek 响应 3、定位文案 2、HTTP 条件请求 2、翻页手势仲裁 20、简报目标日与自动策略 22、简报提示词 10、日程导入导出 20、中国气象局解析 9）
+- 单元测试：127/127 通过（日程重复与生日跨年 9、数日子 15、插件解析 6、MCP 协议与鉴权 6、DeepSeek 响应 3、定位文案 2、HTTP 条件请求 2、翻页手势仲裁 23、简报目标日与自动策略 22、简报提示词 10、日程导入导出 20、中国气象局解析 9）
 
 ## 更新日志
+
+### 1.9.5
+
+- **上下滑动相关代码整体重写**。手势仲裁从 `PointerEventPass.Main` 迁到 `Initial`：
+  父级先看到事件，判横向当帧 `consume()`，子列表在 Main 读到的已是消费过的事件，
+  竖向拖拽根本起不来；判竖向则一个事件都不消费、直接退出，整段手势原样交给列表。
+  删掉了 Channel、UserInput 搬运会话、交还分支与双档 spring，位移改为
+  `PagerState.dispatchRawDelta` 同步落账——手指走多少页面就动多少。
+- **横向门槛回落**：不再需要 2×slop + 领先量兜底（那是为了盖住 Main pass 的子级抢跑），
+  改成 1.5×slop 且横向比竖向多 1.5 倍；斜 45° 与慢速小幅斜滑在数学上必然先到竖向。
+- **滚动位置重写**：简报 / 天气 / 今天各一条 ScrollState，信息流按分类各一条
+  LazyListState；切底部 tab 回来停在原处，分类之间互不串位。分类切换保留默认
+  SizeTransform（`sizeTransform = null` 会丢掉 AnimatedContent 的裁剪，已回退）。
+- **审计后补的两个洞**：`dispatchRawDelta` 不进 MutatorMutex，外部翻页动画会与手指
+  同时写 Pager——拖拽期间用一条空的 `scroll(MutatePriority.UserInput)` 会话占住优先级，
+  同时让 `isScrollInProgress` 为 true（天气图标暂停、页面不提前 settle）；
+  指针在事件里意外消失时标记 interrupted，不再用旧速度甩页。
+- 版本号 1.9.5 / versionCode 23；单测 127 个。
 
 ### 1.9.4
 
