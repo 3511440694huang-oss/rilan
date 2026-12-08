@@ -42,6 +42,10 @@ object PerfProbe {
     @Volatile
     var page: Int = -1
 
+    /** 本窗口内「翻页手势认领」的次数：竖向滑动被误判成翻页时它会持续增长。 */
+    @Volatile
+    var hijacks: Int = 0
+
     private val frames = ArrayDeque<Long>(MAX_FRAMES)
     private var lastFrameNanos = 0L
     private var moveCount = 0
@@ -126,11 +130,13 @@ object PerfProbe {
             "jank=$jank",
             "moves=$moveCount",
             "moveGapMax=$moveGapMaxMs",
+            "hijack=$hijacks",
         ).joinToString(" ")
         write(line)
         // 只清窗口计数：帧样本保留最近 600 个，相当于滚动平均，不会一秒清空。
         moveCount = 0
         moveGapMaxMs = 0L
+        hijacks = 0
         windowStartMs = now
     }
 

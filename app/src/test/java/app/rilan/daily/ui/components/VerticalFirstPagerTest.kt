@@ -69,11 +69,13 @@ class VerticalFirstPagerTest {
 
     @Test
     fun fastLargeHorizontalSwipeGoesToHorizontal() {
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(100f, 10f, slop))
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(-100f, -10f, slop))
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(100f, 8f, slop))
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(-100f, -8f, slop))
         assertEquals(PagerAxis.Horizontal, decidePagerAxis(60f, 5f, slop))
-        // 真实横向滑动常带弧线纵向漂移，只要明显占优就翻页。
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(120f, 50f, slop))
+        // 竖向漂移一旦过 slop，一律归列表——宁可让用户再滑一次，也不抢慢滑。
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(120f, 50f, slop))
+        // 竖向正好踩到 slop：竖向优先。
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(100f, 10f, slop))
     }
 
     @Test
@@ -109,9 +111,23 @@ class VerticalFirstPagerTest {
         // 正好 1.5 : 1 → 不满足「严格大于」，判竖向。
         assertEquals(PagerAxis.Vertical, decidePagerAxis(30f, 20f, slop))
         assertEquals(PagerAxis.Vertical, decidePagerAxis(-30f, -20f, slop))
-        // 多 0.5px 越过占优线 → 翻页。
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(30.5f, 20f, slop))
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(-30.5f, -20f, slop))
+        // 横向多 0.5px 越过占优线，但竖向已经过 slop：仍归列表。
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(30.5f, 20f, slop))
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(-30.5f, -20f, slop))
+        // 竖向仍在阈值内、横向占优，才翻页。
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(30.5f, 9f, slop))
+    }
+
+    @Test
+    fun verticalPastSlopAlwaysBeatsHorizontalRatio() {
+        // 1.9.7 修的边界：竖向已经过 slop（dy=24 > 10），横向比例再占优也不能翻页。
+        // 旧顺序先判横向，dx=40 / dy=24 会命中「40 > 36 且 40 > 24×1.5」，
+        // 于是慢滑被抢成翻页、列表冻住——这正是用户说的「卡手」。
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(40f, 24f, slop))
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(-40f, -24f, slop))
+        assertEquals(PagerAxis.Vertical, decidePagerAxis(200f, 24f, slop))
+        // 竖向没到阈值时，同样的横向比例才允许翻页。
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(40f, 9f, slop))
     }
 
     @Test
@@ -153,8 +169,8 @@ class VerticalFirstPagerTest {
         assertEquals(PagerAxis.Vertical, decidePagerAxis(33f, 22f, deviceSlop))
         // 手指还没滑到任何阈值：继续观察，不抢手势。
         assertEquals(PagerAxis.None, decidePagerAxis(25f, 21f, deviceSlop))
-        // 真正的横向滑动照常翻页。
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(40f, 26f, deviceSlop))
+        // 真正的横向滑动（竖向没到 slop）照常翻页。
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(60f, 20f, deviceSlop))
     }
 
     @Test
@@ -163,7 +179,7 @@ class VerticalFirstPagerTest {
         assertEquals(PagerAxis.Horizontal, decidePagerAxis(11f, 0f, slop, horizontalSlop = 10f))
         assertEquals(PagerAxis.None, decidePagerAxis(9f, 0f, slop, horizontalSlop = 10f))
         // 默认 1.5 倍算占优；把要求提到 3 倍就不够格，竖向到 slop 就归列表。
-        assertEquals(PagerAxis.Horizontal, decidePagerAxis(20f, 10f, slop))
+        assertEquals(PagerAxis.Horizontal, decidePagerAxis(20f, 9f, slop))
         assertEquals(
             PagerAxis.Vertical,
             decidePagerAxis(20f, 10f, slop, horizontalBias = 3f),

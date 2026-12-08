@@ -27,6 +27,8 @@
 
 package app.rilan.daily.ui.components
 
+import app.rilan.daily.core.PerfProbe
+
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.MutatePriority
@@ -98,17 +100,19 @@ private val PageSettleSpec: AnimationSpec<Float> =
  * 手势仲裁：这段单指拖动到底归竖向列表，还是归左右翻页。
  *
  * 规则（顺序不能换）：
- * 1) 横向够格才判翻页：横向至少走 [horizontalSlop]（默认 1.5 × 竖向 slop），
- *    且横向超过竖向的 [horizontalBias] 倍（默认 1.5 倍）；
- * 2) 横向不够格，再看竖向：竖向到了 [verticalSlop] 就整段放弃，留给上下滑列表；
+ * 1) 竖向优先：竖向走到 [verticalSlop] 就整段归列表，**这一条先判**，
+ *    哪怕横向比例更占优也不再翻页；
+ * 2) 竖向还没到阈值时，才看横向：横向至少走 [horizontalSlop]（默认 1.5 × 竖向 slop），
+ *    且横向超过竖向的 [horizontalBias] 倍（默认 1.5 倍）才翻页；
  * 3) 两个门槛都没到就返回 [PagerAxis.None]，继续累计观察。
  *
  * 因为仲裁在 Initial pass、父级先手，横向一判就能 consume，子列表不会已经偷跑，
  * 所以门槛只需压住「斜向漂移」，不需要再额外要求「横向比竖向多走 1.5 × slop」的领先量。
  *
- * 效果（slop = 10）：dx=100 / dy=10 翻页；dx=15 / dy=0 正好够格也翻页；
- * dx=30 / dy=20（正好 1.5 : 1）判竖向；dx=15 / dy=10.7（1 : 0.71）判竖向；
- * dx=12 / dy=12（45°）判竖向；dx=14 / dy=9 继续观察。
+ * 效果（slop = 10）：dx=100 / dy=8 翻页；dx=15 / dy=0 正好够格也翻页；
+ * dx=30 / dy=9（横向占优、竖向未过阈值）翻页；dy≥10 一律竖向，包括
+ * dx=120 / dy=50 这种「横得多但竖漂也过阈值」的手势——宁可让用户再滑一次，
+ * 也不让竖向列表在慢滑时被抢。
  *
  * @param totalX 从按下开始累计的横向位移（px，右正左负）
  * @param totalY 从按下开始累计的纵向位移（px，下正上负）
@@ -125,8 +129,11 @@ internal fun decidePagerAxis(
 ): PagerAxis {
     val dx = abs(totalX)
     val dy = abs(totalY)
-    if (dx >= horizontalSlop && dx > dy * horizontalBias) return PagerAxis.Horizontal
+    // 竖向优先必须真的先判竖向：只要手指已经竖向走满一个 slop，就整段归列表，
+    // 不再看横向比例。反过来（先判横向）会在边界上抢走慢滑——dx=40、dy=24（slop=10 时
+    // dy 早已过阈值）仍满足「横向 > 1.5×竖向」，页面被拖走、列表冻住，正是「卡手」。
     if (dy >= verticalSlop) return PagerAxis.Vertical
+    if (dx >= horizontalSlop && dx > dy * horizontalBias) return PagerAxis.Horizontal
     return PagerAxis.None
 }
 
@@ -286,6 +293,7 @@ fun VerticalFirstPager(
                                     axis = decidePagerAxis(totalX, totalY, viewConfiguration.touchSlop)
                                     if (axis == PagerAxis.Horizontal) {
                                         dragging = true
+                                        PerfProbe.hijacks++
                                         // 先占住 UserInput 优先级：抢掉 PageRail 可能正在跑的
                                         // animateScrollToPage，并让 isScrollInProgress = true。
                                         dragSession = scope.launch {
