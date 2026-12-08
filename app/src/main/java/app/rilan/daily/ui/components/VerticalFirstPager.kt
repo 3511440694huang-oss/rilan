@@ -27,8 +27,6 @@
 
 package app.rilan.daily.ui.components
 
-import app.rilan.daily.core.PerfProbe
-
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.MutatePriority
@@ -246,11 +244,9 @@ fun VerticalFirstPager(
                         requireUnconsumed = false,
                         pass = PointerEventPass.Initial,
                     )
-                    // 上一次吸附还在跑就先按停：否则两段动画会叠加，
-                    // 而且本次手势结束后要负责把它吸回整页（见 finally）。
-                    val interruptedSettle = settleSlot.job?.isActive == true
-                    settleSlot.job?.cancel()
-                    settleSlot.job = null
+                    // 注意：按下这一刻**不**取消吸附动画。竖向滑动不应该碰 pager——
+                    // 之前在这里取消会让卡片停在 96% 缩放/7dp 偏移处直到松手，
+                    // 然后整页再抽一下，正是「手感怪」的一种。只有真的判成横向才取消。
 
                     val tracker = VelocityTracker().apply {
                         addPosition(down.uptimeMillis, down.position)
@@ -293,7 +289,9 @@ fun VerticalFirstPager(
                                     axis = decidePagerAxis(totalX, totalY, viewConfiguration.touchSlop)
                                     if (axis == PagerAxis.Horizontal) {
                                         dragging = true
-                                        PerfProbe.hijacks++
+                                        // 只有确认横向才按停上一次吸附：否则两段翻页动画叠加。
+                                        settleSlot.job?.cancel()
+                                        settleSlot.job = null
                                         // 先占住 UserInput 优先级：抢掉 PageRail 可能正在跑的
                                         // animateScrollToPage，并让 isScrollInProgress = true。
                                         dragSession = scope.launch {
@@ -334,7 +332,8 @@ fun VerticalFirstPager(
                         // 会话不放会让吸附动画排队到下次手势之后。
                         dragSession?.cancel()
                         dragSession = null
-                        if (dragging || interruptedSettle) {
+                        // 只有翻页手势需要收尾吸附；竖向/点击手势完全不碰 pager。
+                        if (dragging) {
                             settle(
                                 velocityX = releaseVelocity(dragging, interrupted) {
                                     tracker.calculateVelocity().x

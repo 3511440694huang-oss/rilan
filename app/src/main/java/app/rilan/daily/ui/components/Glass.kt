@@ -65,6 +65,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -307,6 +309,23 @@ fun GlassCard(
         label = "glassPress",
     )
 
+    // 卡皮预烘：不在 draw 阶段同步跑 BakedGlass.card。大卡首次进入组合时
+    // 像素尺寸要等布局完成才知道，这里用 onSizeChanged 拿到尺寸后丢到后台线程烘，
+    // 烘好之前先用逐层渐变兜底——避免第一帧在渲染回调里做软件 Canvas 卡一下。
+    var cardSize by remember { mutableStateOf(IntSize.Zero) }
+    var skin by remember { mutableStateOf<ImageBitmap?>(null) }
+    val bakeMinHeightPx = with(LocalDensity.current) { 320.dp.toPx() }
+    LaunchedEffect(cardSize, strong, sheen) {
+        val target = cardSize
+        skin = if (target.width > 0 && target.height > 0 && target.height >= bakeMinHeightPx) {
+            withContext(Dispatchers.Default) {
+                runCatching { BakedGlass.card(target, strong, sheen) }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
+
     Box(
         modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
@@ -329,6 +348,7 @@ fun GlassCard(
         Spacer(
             Modifier
                 .matchParentSize()
+                .onSizeChanged { cardSize = it }
                 // 独立 RenderNode：卡片装饰（半分辨率卡皮 + 颗粒 + 高光）不随内容滚动
                 // 每帧重录，滚动时只重录列表本身。默认 Auto 且 alpha=1，不进离屏缓冲。
                 .graphicsLayer()
@@ -388,21 +408,16 @@ fun GlassCard(
                         endX = w * 0.92f,
                     )
                     val dst = IntSize(w.roundToInt(), h.roundToInt())
-                    // 大卡：静态渐变烘成一张半分辨率贴图，每帧只做一次纹理填充，
-                    // 不再逐层重画整卡大小的渐变（两个径向渐变半径接近卡宽）。
-                    val skin = if (h >= 320.dp.toPx()) {
-                        runCatching { BakedGlass.card(dst, strong, sheen) }.getOrNull()
-                    } else {
-                        null
-                    }
+                    // 卡皮由 LaunchedEffect 在后台预烘；这里只查结果，不触发烘焙。
+                    val baked = skin
                     onDrawBehind {
-                        if (skin != null) {
+                        if (baked != null) {
                             drawImage(
-                                image = skin,
+                                image = baked,
                                 dstSize = dst,
-                                // 卡皮是半分辨率、内容是纯渐变 + 已烘进去的颗粒，
-                                // 2px 阶梯在深色玻璃上看不出来，换掉双线性把采样减半。
-                                filterQuality = FilterQuality.None,
+                                // 半分辨率贴图，但翻页/入场有 0.958–1.0 的非整数缩放，
+                                // 最近邻会出摩尔纹与 2px 阶梯，保留双线性。
+                                filterQuality = FilterQuality.Low,
                             )
                         } else {
                             drawRect(fill)
@@ -423,7 +438,8 @@ fun GlassCard(
                 }
         )
 
-        // 双层边：外层是环境光，内层是玻璃的倒角。细线保持矢量，不烘焙。
+        // 双层边：外层环境光 + 内层倒角。放在同一个 layer 里——
+        // 之前两条边分属不同 RenderNode，缩放/翻页时 AA 与取整不同步，会看到双边错位。
         Box(
             Modifier
                 .matchParentSize()
@@ -440,10 +456,6 @@ fun GlassCard(
                     ),
                     shape = shape,
                 )
-        )
-        Box(
-            Modifier
-                .matchParentSize()
                 .padding(1.4.dp)
                 .border(
                     width = 0.6.dp,
@@ -574,8 +586,8 @@ fun SectionLabel(
 private val DividerBrush = Brush.horizontalGradient(
     listOf(
         Color.Transparent,
-        Color.White.copy(alpha = 0.13f),
-        Color.White.copy(alpha = 0.045f),
+        Color.White.copy(alpha = 0.16f),
+        Color.White.copy(alpha = 0.10f),
         Color.Transparent,
     )
 )
@@ -585,7 +597,9 @@ fun GlassDivider(modifier: Modifier = Modifier) {
     Box(
         modifier
             .fillMaxWidth()
-            .height(0.75.dp)
+            // 1dp（常见密度正好 2px）：0.75dp 在滚动时会落在不同小数像素上，
+            // 抗锯齿覆盖每帧变化，低 alpha 细线会「呼吸」——这是「手感怪」的视觉来源之一。
+            .height(1.dp)
             .background(DividerBrush)
     )
 }

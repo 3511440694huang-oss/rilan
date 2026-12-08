@@ -12,8 +12,8 @@ android {
         applicationId = "app.rilan.daily"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "1.9.7"
+        versionCode = 26
+        versionName = "1.9.8"
         vectorDrawables { useSupportLibrary = true }
     }
 

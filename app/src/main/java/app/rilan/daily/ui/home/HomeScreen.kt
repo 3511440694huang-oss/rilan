@@ -75,10 +75,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -94,7 +98,6 @@ import app.rilan.daily.core.EventKind
 import app.rilan.daily.core.HomeState
 import app.rilan.daily.core.NewsItem
 import app.rilan.daily.core.NewsSection
-import app.rilan.daily.core.PerfProbe
 import app.rilan.daily.core.Priority
 import app.rilan.daily.core.ScheduleEvent
 import app.rilan.daily.core.briefTargetNow
@@ -128,9 +131,10 @@ private val WEEK_LABELS = listOf("周一", "周二", "周三", "周四", "周五
 
 /**
  * 悬浮底部导航（56dp 胶囊 + 8dp 间距）会盖住卡片最下面一段。
- * 基础留白 80dp，再叠加系统导航栏高度，三键导航机型也不会把最后一条内容压在胶囊下面。
+ * 胶囊实测占位 64dp，基础留白就取 64dp（原来 80dp 会多出 16dp 空滑），
+ * 再叠加系统导航栏高度，三键导航机型也不会把最后一条内容压在胶囊下面。
  */
-private val CARD_BOTTOM_BASE_INSET = 80.dp
+private val CARD_BOTTOM_BASE_INSET = 64.dp
 
 @Composable
 private fun cardBottomInset(): Dp =
@@ -213,12 +217,7 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     // 落到「信息流」页时先刷一次，比等下一个 2 分钟周期更快。
     LaunchedEffect(pager.settledPage) {
-        // 1.9.6 诊断：把当前页号写进帧日志，区分「信息流卡」还是整页卡。
-        PerfProbe.page = pager.settledPage
         if (pager.settledPage == 2) onOpenFeed()
-    }
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { PerfProbe.page = -1 }
     }
     // 页面底部留白随系统导航栏高度变化，四页共用同一个值，内容不会被胶囊压住。
     val bottomInset = cardBottomInset()
@@ -287,7 +286,20 @@ fun HomeScreen(
                             (pager.currentPage - page) + pager.currentPageOffsetFraction
                             ).absoluteValue.coerceIn(0f, 1f)
                         if (distance > 0.002f) {
-                            drawRect(RilanColors.Ink.copy(alpha = 0.18f * distance))
+                            // 夜色要跟着卡片圆角走：整页 drawRect 会给圆角补上四个直角黑块。
+                            val radius = 32.dp.toPx()
+                            val path = Path().apply {
+                                addRoundRect(
+                                    RoundRect(
+                                        left = 0f,
+                                        top = 0f,
+                                        right = size.width,
+                                        bottom = size.height,
+                                        cornerRadius = CornerRadius(radius),
+                                    ),
+                                )
+                            }
+                            drawPath(path, RilanColors.Ink.copy(alpha = 0.18f * distance))
                         }
                     },
             ) {
@@ -914,23 +926,19 @@ private fun NewsPage(
                         categoriesExpanded = false
                     },
                 )
-                if (selected != null && active == null) {
-                    Text(
-                        "这个分类暂时没有内容，先显示全部。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = RilanColors.TextTertiary,
-                    )
-                }
-                if (!contentError.isNullOrBlank()) {
-                    ErrorLine(contentError)
-                }
+                // 这两类提示行会改变高度，不能放在固定页头里：它们出现/消失会让
+                // 下方 LazyColumn 的 viewport 重新测量，滑动中内容整体跳一下。
+                // 统一挪到列表首项，页头高度保持恒定。
             }
 
-            AnimatedContent(
-                targetState = active?.category,
-                modifier = Modifier
+            Box(
+                Modifier
                     .weight(1f)
                     .fillMaxWidth(),
+            ) {
+            AnimatedContent(
+                targetState = active?.category,
+                modifier = Modifier.fillMaxSize(),
                 transitionSpec = {
                     // 两段内容都是 fillMaxSize、父级高度由 weight(1f) 定死，尺寸本来就相同。
                     // 不用 sizeTransform = null：它同时会丢掉 AnimatedContent 的 clip，
@@ -953,9 +961,22 @@ private fun NewsPage(
                 LazyColumn(
                     Modifier.fillMaxSize(),
                     // 状态跟着分类走：这个分类上次停在哪，切回来就从哪继续。
-                    state = feedScroll(category),
+                    state = remember(category) { feedScroll(category) },
                     contentPadding = PaddingValues(bottom = bottomInset),
                 ) {
+                    if (selected != null && active == null) {
+                        item {
+                            Text(
+                                "这个分类暂时没有内容，先显示全部。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RilanColors.TextTertiary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                    if (!contentError.isNullOrBlank()) {
+                        item { ErrorLine(contentError, Modifier.padding(horizontal = 20.dp, vertical = 4.dp)) }
+                    }
                     if (!error.isNullOrBlank()) {
                         item {
                             ErrorLine(
@@ -1013,6 +1034,22 @@ private fun NewsPage(
                         }
                     }
                 }
+            }
+                // 列表上沿被 AnimatedContent/clipScrollableContainer 硬切，32dp 圆角卡上
+                // 会看到整行被削掉。盖一层 26dp 的卡底色渐隐，让内容淡出而不是被切断。
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .drawBehind {
+                            drawRect(
+                                Brush.verticalGradient(
+                                    listOf(RilanColors.Ink.copy(alpha = 0.62f), Color.Transparent),
+                                ),
+                            )
+                        }
+                )
             }
         }
     }
