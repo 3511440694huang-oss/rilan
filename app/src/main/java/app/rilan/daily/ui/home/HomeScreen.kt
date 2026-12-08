@@ -94,6 +94,7 @@ import app.rilan.daily.core.EventKind
 import app.rilan.daily.core.HomeState
 import app.rilan.daily.core.NewsItem
 import app.rilan.daily.core.NewsSection
+import app.rilan.daily.core.PerfProbe
 import app.rilan.daily.core.Priority
 import app.rilan.daily.core.ScheduleEvent
 import app.rilan.daily.core.briefTargetNow
@@ -212,7 +213,12 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     // 落到「信息流」页时先刷一次，比等下一个 2 分钟周期更快。
     LaunchedEffect(pager.settledPage) {
+        // 1.9.6 诊断：把当前页号写进帧日志，区分「信息流卡」还是整页卡。
+        PerfProbe.page = pager.settledPage
         if (pager.settledPage == 2) onOpenFeed()
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { PerfProbe.page = -1 }
     }
     // 页面底部留白随系统导航栏高度变化，四页共用同一个值，内容不会被胶囊压住。
     val bottomInset = cardBottomInset()
@@ -876,6 +882,8 @@ private fun NewsPage(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    // 页头与筛选行不随列表滚动，单独一层，滚动时不再重录这些文字。
+                    .graphicsLayer()
                     .padding(start = 20.dp, end = 20.dp, top = 38.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {

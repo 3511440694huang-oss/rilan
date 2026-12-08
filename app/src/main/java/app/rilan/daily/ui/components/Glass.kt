@@ -329,6 +329,9 @@ fun GlassCard(
         Spacer(
             Modifier
                 .matchParentSize()
+                // 独立 RenderNode：卡片装饰（半分辨率卡皮 + 颗粒 + 高光）不随内容滚动
+                // 每帧重录，滚动时只重录列表本身。默认 Auto 且 alpha=1，不进离屏缓冲。
+                .graphicsLayer()
                 .drawWithCache {
                     val w = size.width
                     val h = size.height
@@ -424,6 +427,7 @@ fun GlassCard(
         Box(
             Modifier
                 .matchParentSize()
+                .graphicsLayer()
                 .border(
                     width = 1.dp,
                     brush = Brush.linearGradient(
