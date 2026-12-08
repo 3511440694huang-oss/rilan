@@ -1,6 +1,8 @@
 package app.rilan.daily.ui.components
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -169,5 +171,16 @@ class VerticalFirstPagerTest {
     fun singlePageOrEmptyAlwaysZero() {
         assertEquals(0, settleTargetPage(0, 0f, -5000f, 1))
         assertEquals(0, settleTargetPage(0, 0f, 0f, 0))
+    }
+
+    @Test
+    fun childScrollTakesOverOnlyAfterPagerClaimedTheGesture() {
+        // 未判轴前子列表消费：本来就走「让路」分支，不是交还。
+        assertFalse(shouldHandBackToChild(dragging = false, consumed = true))
+        // 已经判给翻页后子列表才开始竖滚：必须交还，否则两边同时跑。
+        assertTrue(shouldHandBackToChild(dragging = true, consumed = true))
+        // 翻页中没人抢：继续跟手。
+        assertFalse(shouldHandBackToChild(dragging = true, consumed = false))
+        assertFalse(shouldHandBackToChild(dragging = false, consumed = false))
     }
 }

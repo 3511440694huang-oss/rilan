@@ -164,8 +164,13 @@ data class WeatherData(
     val hourly: List<HourlyWeather> = emptyList(),
     val daily: List<DailyWeather> = emptyList(),
     val air: AirQuality? = null,
+    /**
+     * 官方天气现象原文（中国气象局站点返回，如「阴转多云」中的当前时段文案）。
+     * 非空时优先于按 [weatherCode] 猜出来的 WMO 文案，保证卡片上写的是气象台原话。
+     */
+    val conditionText: String = "",
 ) {
-    val condition: String get() = weatherLabel(weatherCode)
+    val condition: String get() = conditionText.ifBlank { weatherLabel(weatherCode) }
     val highDelta: Double? get() = yesterdayHigh?.let { high - it }
     val lowDelta: Double? get() = yesterdayLow?.let { low - it }
 

@@ -297,6 +297,7 @@ object JsonCodec {
     fun encodeWeather(w: WeatherData): String = JSONObject().apply {
         put("city", w.city)
         put("place", w.place)
+        put("conditionText", w.conditionText)
         put("updatedAt", w.updatedAt)
         put("currentTemp", w.currentTemp)
         put("feelsLike", w.feelsLike)
@@ -380,6 +381,7 @@ object JsonCodec {
                 hourly = hourly,
                 daily = daily,
                 air = air,
+                conditionText = o.optString("conditionText"),
             )
         }.getOrNull()
     }

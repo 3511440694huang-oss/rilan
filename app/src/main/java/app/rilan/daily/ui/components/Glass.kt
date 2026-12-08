@@ -20,6 +20,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.ImageShader
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -80,7 +82,6 @@ import app.rilan.daily.ui.theme.RilanColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
-import kotlin.random.Random
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 背景：深靛蓝的夜、月光与地平线的杏桃。壁纸退到远处，只负责给玻璃提供折射。
@@ -93,6 +94,12 @@ fun AppBackdrop(
     content: @Composable BoxScope.() -> Unit,
 ) {
     var photo by remember { mutableStateOf<ImageBitmap?>(null) }
+    // 整屏合成图 = 壁纸（Crop + 1.16 放大 + 上移）+ 夜色 + 四角 + 颗粒，一张 1:1 位图。
+    // 单一强引用：整屏 ARGB_8888 约 10MB，塞进 BakedGlass 的 16MB LruCache 会把
+    // 最常命中的卡皮挤掉（两者面积相当，正好互相淘汰），所以这里各管各的。
+    // 旧图只被 Crossfade 的过渡持有，600ms 结束后自然释放，不留第二份副本。
+    var composed by remember { mutableStateOf<ImageBitmap?>(null) }
+
     // 按屏幕短边解码，并限制解码总像素：横屏 4K 壁纸全量解码极易 OOM，
     // 旧版按长边解码在 Crossfade 期间两张位图叠加接近 46MB，低内存机型会闪退、
     // 滚动时大位图合成也会卡顿。短边尺寸已够铺满竖屏（上面还压着两层 scrim）。
@@ -105,6 +112,8 @@ fun AppBackdrop(
         val path = wallpaper?.path
         if (path == null) {
             photo = null
+            // 无壁纸时立刻丢掉旧合成图，否则清壁纸会残影，也白白占着 10MB。
+            composed = null
             return@LaunchedEffect
         }
         photo = withContext(Dispatchers.IO) {
@@ -112,70 +121,119 @@ fun AppBackdrop(
         }
     }
 
-    Box(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        // 容器真实像素尺寸（fillMaxSize 之后的实际大小）。不用 displayMetrics 蒙：
+        // 分屏、折叠屏、手势条下两者并不相等，尺寸错了合成图会被拉伸/裁切。
+        val dst = if (constraints.hasBoundedWidth && constraints.hasBoundedHeight) {
+            IntSize(constraints.maxWidth, constraints.maxHeight)
+        } else {
+            IntSize.Zero
+        }
+
+        // 烘焙只依赖「壁纸路径 + 容器像素尺寸」。photo 是同一路径的解码产物，
+        // 放进 key 只为解码完成后自动接上烘焙；滚动中的每帧重组、滚动位置变化
+        // 都不会改这些 key，因此不存在「滑动时重新烘焙」的路径。
+        LaunchedEffect(wallpaper?.path, dst, photo) {
+            val path = wallpaper?.path
+            val source = photo
+            if (path == null || source == null || dst == IntSize.Zero) return@LaunchedEffect
+            val baked = withContext(Dispatchers.IO) {
+                runCatching { BakedGlass.backdrop(source.asAndroidBitmap(), dst) }.getOrNull()
+            }
+            // 失败时置空 → 回落到下面的分层路径（4 层），比黑屏/错图安全；
+            // 正在烘新壁纸时旧值仍在这里，画面保持上一张，绝不留白。
+            composed = baked
+        }
+
         // 每天一张必应壁纸，铺满整屏；卡片是它上面的一张半透明玻璃。
         Crossfade(
-            targetState = photo,
-            // 两张全屏位图同时合成是最重的一帧，1.1 秒实在太久，收到 600ms 仍然够柔和。
+            targetState = composed,
+            // 旧合成图 → 新合成图，与原壁纸切换同一节奏：600ms 仍然够柔和，
+            // 两张整屏位图同时合成的窗口也最短。
             animationSpec = tween(600),
-            label = "dailyWallpaper",
-        ) { bmp ->
-            if (bmp != null) {
-                Box(Modifier.fillMaxSize()) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = 1.16f
-                                scaleY = 1.16f
-                                translationY = size.height * -0.07f
-                            },
-                    )
-                    // 一层深靛蓝的夜色压住照片的亮部，保证白字与玻璃上方的可读性。
-                    // scrim + 极淡夜色合成一张半分辨率贴图：原来每帧两次全屏
-                    // 半透明填充，现在只贴一次纹理，视觉不变。
-                    Spacer(
-                        Modifier
-                            .fillMaxSize()
-                            .drawWithCache {
-                                val dst = IntSize(
-                                    size.width.roundToInt(),
-                                    size.height.roundToInt(),
-                                )
-                                val scrim = runCatching { BakedGlass.backdropScrim(dst) }.getOrNull()
-                                onDrawBehind {
-                                    if (scrim != null) {
-                                        drawImage(
-                                            image = scrim,
-                                            dstSize = dst,
-                                            filterQuality = FilterQuality.Low,
-                                        )
-                                    } else {
-                                        drawRect(BackdropScrim)
-                                        drawRect(BackdropTint)
-                                    }
-                                }
-                            }
-                    )
-                }
+            label = "bakedBackdrop",
+        ) { baked ->
+            if (baked != null) {
+                // 背景每帧只剩这一层 1:1 纹理填充。
+                Spacer(
+                    Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            drawImage(
+                                image = baked,
+                                dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                                // 合成图按容器像素 1:1 绘制，任何高质量采样都是白费。
+                                filterQuality = FilterQuality.Low,
+                            )
+                        }
+                )
             } else {
-                FallbackBackdrop()
+                // 烘焙中 / 烘焙失败 / 无界尺寸：保留改造前的分层路径。
+                Crossfade(
+                    targetState = photo,
+                    animationSpec = tween(600),
+                    label = "dailyWallpaper",
+                ) { bmp ->
+                    if (bmp != null) LayeredWallpaperBackdrop(bmp) else NoWallpaperBackdrop()
+                }
             }
         }
 
-        // 四角压暗已经烘进壁纸压暗贴图，这里只剩一层颗粒：
-        // 整屏填充从「scrim + 夜色 + 四角 + 颗粒」四次降到「压暗贴图 + 颗粒」两次。
+        content()
+    }
+}
+
+/**
+ * 分层降级路径：壁纸 + 半分辨率压暗贴图 + 颗粒。
+ * 只在合成图就绪前（首帧、烘焙中、烘焙失败、尺寸无界）出现，不是常态。
+ */
+@Composable
+private fun LayeredWallpaperBackdrop(photo: ImageBitmap) {
+    Box(Modifier.fillMaxSize()) {
+        Image(
+            bitmap = photo,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    // 与 BakedGlass.backdrop 里的矩阵共用同一组常量，两条路径不能各写一套。
+                    scaleX = WallpaperZoom
+                    scaleY = WallpaperZoom
+                    translationY = size.height * -WallpaperRise
+                },
+        )
+        // 一层深靛蓝的夜色压住照片的亮部，保证白字与玻璃上方的可读性。
         Spacer(
             Modifier
                 .fillMaxSize()
-                .graphicsLayer()
-                .drawBehind { drawRect(GrainBrush, alpha = 0.22f) }
+                .drawWithCache {
+                    val dst = IntSize(
+                        size.width.roundToInt(),
+                        size.height.roundToInt(),
+                    )
+                    val scrim = runCatching { BakedGlass.backdropScrim(dst) }.getOrNull()
+                    onDrawBehind {
+                        if (scrim != null) {
+                            drawImage(
+                                image = scrim,
+                                dstSize = dst,
+                                // 纯渐变 + 噪点的半分辨率贴图，2px 阶梯看不出来，
+                                // 用 None 把 GPU 采样成本减半。
+                                filterQuality = FilterQuality.None,
+                            )
+                        } else {
+                            drawRect(BackdropScrim)
+                            drawRect(BackdropTint)
+                        }
+                    }
+                }
         )
-
-        content()
+        Spacer(
+            Modifier
+                .fillMaxSize()
+                .drawBehind { drawRect(GrainBrush, alpha = BackdropGrainAlpha) }
+        )
     }
 }
 
@@ -209,6 +267,22 @@ private fun FallbackBackdrop() {
                 }
             }
     )
+}
+
+/**
+ * 完全没有壁纸（首次启动、解码失败）：夜幕 + 月光 + 四角压暗。
+ * 改造前整屏那层 0.22 颗粒同样叠在没有壁纸的状态上，这里补回同一层，观感不变。
+ */
+@Composable
+private fun NoWallpaperBackdrop() {
+    Box(Modifier.fillMaxSize()) {
+        FallbackBackdrop()
+        Spacer(
+            Modifier
+                .fillMaxSize()
+                .drawBehind { drawRect(GrainBrush, alpha = BackdropGrainAlpha) }
+        )
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -250,8 +324,8 @@ fun GlassCard(
                 } else Modifier
             ),
     ) {
-        // 玻璃本体：大卡的静态渐变走半分辨率烘焙贴图，小卡保持逐层绘制。
-        // 颗粒 / 顶部高光 / 双层描边仍在全分辨率下画，避免发糊。
+        // 玻璃本体：大卡的静态渐变 + 颗粒走半分辨率烘焙贴图（每帧一次纹理填充），
+        // 小卡保持逐层绘制。顶部高光 / 双层描边仍在全分辨率下画，避免发糊。
         Spacer(
             Modifier
                 .matchParentSize()
@@ -323,7 +397,9 @@ fun GlassCard(
                             drawImage(
                                 image = skin,
                                 dstSize = dst,
-                                filterQuality = FilterQuality.Low,
+                                // 卡皮是半分辨率、内容是纯渐变 + 已烘进去的颗粒，
+                                // 2px 阶梯在深色玻璃上看不出来，换掉双线性把采样减半。
+                                filterQuality = FilterQuality.None,
                             )
                         } else {
                             drawRect(fill)
@@ -331,9 +407,9 @@ fun GlassCard(
                             drawCircle(warmLight, radius = w * 0.7f, center = Offset(w * 0.98f, h))
                             drawRect(sheenBrush)
                             drawRect(innerShadow)
+                            // 小卡 / 烘焙失败：颗粒仍在全分辨率逐层画，行为与改造前一致。
+                            drawRect(GrainBrush, alpha = CardGrainAlpha)
                         }
-                        // 颗粒保持全分辨率：半分辨率放大后噪点会糊成一片。
-                        drawRect(GrainBrush, alpha = 0.52f)
                         drawLine(
                             brush = topLine,
                             start = Offset(w * 0.08f, lineY),
@@ -798,25 +874,12 @@ private fun photoBitmap(path: String, targetEdge: Int): ImageBitmap? {
 }
 
 private val Grain: ImageBitmap by lazy {
-    val size = 96
-    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val random = Random(71)
-    val pixels = IntArray(size * size)
-    for (index in pixels.indices) {
-        val roll = random.nextInt(100)
-        val alpha = when {
-            roll < 3 -> 40
-            roll < 12 -> 22
-            roll < 30 -> 9
-            else -> 0
-        }
-        val rgb = if (random.nextBoolean()) 0xFFFFFF else 0x000000
-        pixels[index] = (alpha shl 24) or rgb
-    }
-    bitmap.setPixels(pixels, 0, size, 0, 0, size, size)
-    bitmap.asImageBitmap()
+    // 噪点像素由 BakedGlass 生成：全分辨率画刷和烘焙必须用同一张，否则两条路径的颗粒质感分叉。
+    // asImageBitmap() 只是包装同一个 Bitmap，不复制像素。
+    GrainBitmap.asImageBitmap()
 }
 
+/** 全分辨率颗粒画刷：小卡 / 分层背景 / 无壁纸这三种降级路径仍用它。 */
 private val GrainBrush: ShaderBrush by lazy {
     ShaderBrush(ImageShader(Grain, TileMode.Mirror, TileMode.Mirror))
 }

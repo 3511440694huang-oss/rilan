@@ -111,7 +111,7 @@ class AppRepository(context: Context) : McpHost {
     val pluginErrors: StateFlow<List<String>> = pluginStore.errors
     val pluginDirectory: String get() = pluginStore.directoryPath
 
-    private val weatherClient = WeatherClient()
+    private val weatherClient = WeatherClient(appContext)
     private val locationClient = LocationClient(appContext)
     private val contentFetcher = ContentFetcher()
     private val wallpaperClient = WallpaperClient(appContext)

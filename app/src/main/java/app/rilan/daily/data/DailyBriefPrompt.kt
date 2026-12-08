@@ -109,10 +109,14 @@ object DailyBriefPrompt {
             )
             return
         }
+        // 中国气象局站点接口不提供降水概率与紫外线：没有就整段省略，
+        // 不能把 -1 / 0 当成真实值喂给模型（会写出「降水概率 -1%」）。
+        val precipText = if (weather.precipProb >= 0) "降水概率 ${weather.precipProb}%，" else ""
+        val uvText = if (weather.uvIndex > 0.0) "，紫外线 ${weather.uvIndex.roundToInt()}" else ""
         prompt.appendLine(
-            "今天 ${num(weather.low)}–${num(weather.high)}°C，降水概率 ${weather.precipProb}%，" +
+            "今天 ${num(weather.low)}–${num(weather.high)}°C，${precipText}" +
                 "湿度 ${weather.humidity}%，风 ${windDirectionLabel(weather.windDirection)} " +
-                "${weather.windSpeed.roundToInt()} km/h，紫外线 ${weather.uvIndex.roundToInt()}" +
+                "${weather.windSpeed.roundToInt()} km/h${uvText}" +
                 (weather.air?.let {
                     "，空气质量 PM2.5 ${it.pm25.roundToInt()}，AQI ${it.aqi}"
                 } ?: "") + "。"
@@ -136,9 +140,10 @@ object DailyBriefPrompt {
                 "今天预报暂未取到，只能参考当前实况。"
             }
         }
+        val precip = if (day.precipProb >= 0) "，降水概率 ${day.precipProb}%" else ""
+        val uv = if (day.uvIndex > 0.0) "，紫外线 ${day.uvIndex.roundToInt()}" else ""
         return "${target.dayLabel}预报：${shortDate(day.date)}，${weatherLabel(day.code)}，" +
-            "最低 ${deg(day.low)}，最高 ${deg(day.high)}，降水概率 ${day.precipProb}%，" +
-            "紫外线 ${day.uvIndex.roundToInt()}。"
+            "最低 ${deg(day.low)}，最高 ${deg(day.high)}${precip}${uv}。"
     }
 
     // ── 日程 ────────────────────────────────────────────────────────────────

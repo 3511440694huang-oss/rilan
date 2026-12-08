@@ -408,6 +408,16 @@ private fun WeatherBody(weather: WeatherData) {
 
         GlassDivider()
         MetricGrid(weather)
+        // 只有走中国气象局官方源时 conditionText 才非空；把来源写出来，
+        // 用户能一眼确认卡片上的数字不是「另一个模型算的」。
+        if (weather.conditionText.isNotBlank()) {
+            Text(
+                "天气数据：中国气象局",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = RilanColors.TextTertiary,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -447,11 +457,15 @@ private fun HourlyStrip(weather: WeatherData, accent: Color) {
                 letterSpacing = 0.4.sp,
             )
             Spacer(Modifier.weight(1f))
-            GlassPill(
-                text = "降水 ${weather.precipProb}%",
-                color = accent.copy(alpha = 0.95f),
-                background = accent.copy(alpha = 0.10f),
-            )
+            // 降水概率只有全球模式给（中国气象局站点接口没有），拿不到就不显示，
+            // 不能写一个 0% 冒充官方数据。
+            if (weather.precipProb >= 0) {
+                GlassPill(
+                    text = "降水 ${weather.precipProb}%",
+                    color = accent.copy(alpha = 0.95f),
+                    background = accent.copy(alpha = 0.10f),
+                )
+            }
         }
         Row(
             Modifier.fillMaxWidth(),

@@ -1,5 +1,6 @@
 package app.rilan.daily.data
 
+import android.content.Context
 import android.util.Log
 import app.rilan.daily.BuildConfig
 import app.rilan.daily.core.AirQuality
@@ -43,7 +44,13 @@ import java.util.concurrent.CancellationException
  * - 失败抛 [HttpException] 或带中文信息的 [IOException]，由仓库捕获后展示。
  * - 「今天 / 昨天」以接口返回的 timezone 为准（用户设备时区可能与城市不同）。
  */
-class WeatherClient {
+class WeatherClient(context: Context? = null) {
+
+    /**
+     * 官方源（中国气象局 weather.cma.cn）：有 Context 才能读 assets 里的全国站点表。
+     * 它是首选源；不可达时自动回退到下面的 Open-Meteo 竞速链，天气卡不会空窗。
+     */
+    private val cma = context?.let { CmaWeatherClient(it) }
 
     /**
      * 空气质量是可选模块：放进独立作用域并行拉取。
@@ -189,9 +196,10 @@ class WeatherClient {
             null
         }
         try {
-            // 总预算兜底：哪怕源全都在慢慢吞吞，也不能让卡片无限转圈。
-            // 超时转成中文 IOException，交给仓库走既有的错误态文案。
-            val data = withTimeoutOrNull(TOTAL_BUDGET_MS) { fetchForecast(settings) }
+            // 首选中国气象局官方源：城市高低温、实况、天气现象都取国家气象站的值，
+            // 与手机自带天气（同源）对得上；官方源超时/不可达才回退到全球模式竞速链。
+            val data = fetchOfficial(settings)
+                ?: withTimeoutOrNull(TOTAL_BUDGET_MS) { fetchForecast(settings) }
                 ?: throw IOException("获取天气失败：天气服务响应超时")
             val air = reusableAir ?: withTimeoutOrNull(AIR_WAIT_MS) { airJob?.await() }
             if (airJob != null) {
@@ -218,6 +226,13 @@ class WeatherClient {
      * 这个接口只负责让卡片上的温度、体感、风、天气现象尽快跟上最新值。
      */
     suspend fun fetchCurrent(settings: AppSettings): WeatherNow? = withContext(Dispatchers.IO) {
+        // 官方实况优先：60 秒一次的心跳也必须是气象台的值，不能一会官方一会模式值。
+        cma?.let { client ->
+            val official = withTimeoutOrNull(CMA_CURRENT_BUDGET_MS) {
+                runCatching { client.fetchNow(settings) }.getOrNull()
+            }
+            if (official != null) return@withContext official
+        }
         // 轻量轮询同样走对冲竞速，并加总预算兜底：一次轮询失败不能拖住下个心跳。
         val now = withTimeoutOrNull(CURRENT_BUDGET_MS) {
             // 把「缺字段 / 温度非法」这类软失败也当作该源不可用，继续竞速。
@@ -256,6 +271,14 @@ class WeatherClient {
         } ?: throw IOException("获取实时天气失败：天气服务响应超时")
         // 所有源都成功返回但无有效数据时，维持原有「静默返回 null」语义（仓库侧不弹错）。
         now
+    }
+
+    /** 官方源总预算：比整轮预算短，超时立刻回退，不让卡片等两个源。 */
+    private suspend fun fetchOfficial(settings: AppSettings): WeatherData? {
+        val client = cma ?: return null
+        return withTimeoutOrNull(CMA_BUDGET_MS) {
+            runCatching { client.fetch(settings) }.getOrNull()
+        }
     }
 
     private suspend fun fetchForecast(settings: AppSettings): WeatherData {
@@ -772,6 +795,12 @@ class WeatherClient {
 
         /** 轻量实时轮询的总预算：一次失败不能拖住下个心跳，也服务冷启动「先出温度」。 */
         const val CURRENT_BUDGET_MS = 9_000L
+
+        /** 官方源全量预算：比整轮短，超时立刻让位给备用竞速链。 */
+        const val CMA_BUDGET_MS = 7_000L
+
+        /** 官方源 60s 心跳预算：实况接口很小，2 秒拿不到就换源。 */
+        const val CMA_CURRENT_BUDGET_MS = 3_500L
 
         /**
          * met.no ToS 要求的 UA：App 名 / 版本 + 可提 issue 的仓库。

@@ -2,6 +2,7 @@
 
 package app.rilan.daily.ui.components
 
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -67,6 +68,26 @@ private const val HORIZONTAL_LEAD_FACTOR = 1.5f
 private const val FLING_THRESHOLD = 700f
 
 /**
+ * 收尾 spring：拖拽翻页抬手后的正常吸附。
+ */
+private val PageSettleSpec: AnimationSpec<Float> =
+    spring(stiffness = 360f, dampingRatio = 0.86f)
+
+/**
+ * 短距离收尾 spring：多指按下、把翻页交还给列表、以及被打断的吸附都只走很短的距离，
+ * 用更硬、回弹更小的 spring 收回去，减少「被吸一下再弹回」的感觉。
+ *
+ * 不加 visibilityThreshold：`animateScrollToPage` 的动画量是像素偏移，
+ * 提前结束会留下不到 1px 的缝隙，`settledPage` 可能迟迟不更新，反而更容易看出不对。
+ */
+private val QuickSettleSpec: AnimationSpec<Float> =
+    spring(stiffness = 520f, dampingRatio = 0.9f)
+
+/** 收尾吸附用哪档 spring：quick 只用于「不是一次完整翻页」的收回。 */
+private fun settleSpec(quick: Boolean): AnimationSpec<Float> =
+    if (quick) QuickSettleSpec else PageSettleSpec
+
+/**
  * 手势仲裁：这段单指拖动到底归竖向列表，还是归左右翻页。
  *
  * 规则（顺序不能换）：
@@ -108,6 +129,20 @@ internal fun decidePagerAxis(
     if (dy >= verticalSlop) return PagerAxis.Vertical
     return PagerAxis.None
 }
+
+/**
+ * 翻页进行中，这一事件是否该把整段手势交还给子列表。
+ *
+ * 为什么需要它：Compose 的 Main pass 是「子先父后」，子列表消费本事件时我们已经
+ * 在下一帧才能看到（isConsumed 由子级写入、父级读到 true）。父级再也无法取消
+ * 子列表已经开始的竖向拖拽，唯一正确的做法是立刻停止翻页、就近吸附——
+ * 否则就是「一边翻页一边竖滚，抬手又被 spring 拽回」。
+ *
+ * @param dragging 这段手势是否已经判给翻页
+ * @param consumed 本事件是否被子列表消费
+ */
+internal fun shouldHandBackToChild(dragging: Boolean, consumed: Boolean): Boolean =
+    dragging && consumed
 
 /**
  * 抬手后该吸附到第几页。
@@ -180,6 +215,29 @@ fun VerticalFirstPager(
     Box(
         modifier = if (swipeEnabled) {
             modifier.pointerInput(state, swipeEnabled) {
+                // 收尾吸附统一入口：
+                // - 一次完整翻页用 PageSettleSpec（360/0.86），保持原来的柔和吸附；
+                // - 「没翻成页 / 被列表接管 / 多指中断」只走了几十像素，用 QuickSettleSpec
+                //   更快收回，减少「被吸一下再弹回」的感觉。两者都不改动画距离。
+                fun snapBack(quick: Boolean, velocityX: Float, sessionJob: Job?) {
+                    settle.job?.cancel()
+                    settle.job = scope.launch {
+                        // 先等 UserInput 会话释放 mutex、最后一个位移落账，再读页码：
+                        // 提前读会按旧位置算目标页，吸附动画起点就会抖一下。
+                        sessionJob?.join()
+                        val target = settleTargetPage(
+                            currentPage = state.currentPage,
+                            offsetFraction = state.currentPageOffsetFraction,
+                            velocityX = velocityX,
+                            pageCount = state.pageCount,
+                        )
+                        state.animateScrollToPage(
+                            page = target,
+                            animationSpec = settleSpec(quick),
+                        )
+                    }
+                }
+
                 awaitEachGesture {
                     val down = awaitFirstDown(
                         requireUnconsumed = false,
@@ -194,6 +252,8 @@ fun VerticalFirstPager(
                     var dragging = false
                     // 多指按下：不再跟手，只做就近吸附。
                     var snapOnly = false
+                    // 翻页中途被竖向列表接管：同样只做就近吸附。
+                    var handedBack = false
 
                     try {
                         while (true) {
@@ -212,7 +272,15 @@ fun VerticalFirstPager(
                                 totalX += change.positionChangeIgnoreConsumed().x
                                 totalY += change.positionChangeIgnoreConsumed().y
                                 when (decidePagerAxis(totalX, totalY, viewConfiguration.touchSlop)) {
-                                    PagerAxis.Vertical -> break // 让给上下滑列表
+                                    PagerAxis.Vertical -> {
+                                        // 上一次翻页吸附若还在跑，竖向拖动期间 Pager offset
+                                        // 每帧变化，两页全屏卡会跟着每帧失效重绘。先收掉它，
+                                        // 并立刻吸回最近整页，绝不把页面停在半途。
+                                        if (settle.job?.isActive == true) {
+                                            snapBack(quick = true, velocityX = 0f, sessionJob = null)
+                                        }
+                                        break // 让给上下滑列表
+                                    }
                                     PagerAxis.Horizontal -> {
                                         settle.job?.cancel()
                                         // 旧会话先收摊：关 Channel 让它的滚动循环退出，
@@ -242,6 +310,14 @@ fun VerticalFirstPager(
                                     PagerAxis.None -> Unit
                                 }
                             } else {
+                                // Main pass 是「子先父后」：子列表若在同一事件里消费了，
+                                // 说明它已经开始竖向拖拽。此时再 consume 也阻止不了它，
+                                // 只会让「翻页 + 竖滚」同时跑、抬手被 spring 拽回。
+                                // 所以立刻交还：关 Channel 结束 UserInput 会话，走就近吸附。
+                                if (shouldHandBackToChild(dragging = true, consumed = change.isConsumed)) {
+                                    handedBack = true
+                                    break
+                                }
                                 change.consume()
                                 // 手指左移 dx < 0 → 下一页，所以取负，交给 UserInput 会话。
                                 drag.channel?.trySend(
@@ -259,25 +335,14 @@ fun VerticalFirstPager(
                     }
 
                     if (dragging) {
-                        val velocityX = if (snapOnly) 0f else tracker.calculateVelocity().x
+                        val velocityX = if (snapOnly || handedBack) 0f else tracker.calculateVelocity().x
                         val sessionJob = drag.job
                         drag.job = null
-                        settle.job?.cancel()
-                        settle.job = scope.launch {
-                            // 先等 UserInput 会话释放 mutex、最后一个位移落账，再读页码：
-                            // 提前读会按旧位置算目标页，吸附动画起点就会抖一下。
-                            sessionJob?.join()
-                            val target = settleTargetPage(
-                                currentPage = state.currentPage,
-                                offsetFraction = state.currentPageOffsetFraction,
-                                velocityX = velocityX,
-                                pageCount = state.pageCount,
-                            )
-                            state.animateScrollToPage(
-                                page = target,
-                                animationSpec = spring(stiffness = 360f, dampingRatio = 0.86f),
-                            )
-                        }
+                        snapBack(
+                            quick = snapOnly || handedBack,
+                            velocityX = velocityX,
+                            sessionJob = sessionJob,
+                        )
                     }
                 }
             }
